@@ -837,6 +837,28 @@ build_findutils() {
 # mismatches are pre-existing and unchanged (exit code
 # for calling a variable, atan2 argument order). Crate
 # tests 39/39. Binary 2,552,712 -> 2,548,616 B (fat LTO).
+# A twenty-first step fixes the two remaining mismatches
+# from the twentieth step's differential. `atan2(y, x)`
+# computed the arguments swapped (`atan2(1, 0)` printed 0,
+# not 1.5708); it now passes them in gawk's order. Calling
+# a variable as a function (`x = 3; x(1)`) exited 2 at
+# runtime after earlier output; the parser now records
+# names used as a variable or array in source order
+# (parameters seed their function body, special variables
+# count too) and rejects the call at parse time, exit 1
+# with nothing run, as in gawk. A name only ever called
+# stays a runtime fatal, exit 2, and a spaced `x (1)` is
+# still concatenation. The math built-ins also get gawk's
+# fixed-arity parse check (`sin()` panicked, `atan2(1)`
+# silently used 0). A 108-case differential vs gawk 5.3.1
+# (atan2 grid, math arity, variable/array/parameter/
+# special-variable calls, spaced calls, general sample):
+# 106 cases match gawk on stdout+exit, 56 previously
+# failing cases now match, 0 regressions; the 2 remaining
+# mismatches are a last-digit `%.17g` atan2 difference
+# and a variable assigned inside one function body called
+# in a later rule. Crate tests 39/39. Binary
+# 2,548,616 -> 2,552,712 B (fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

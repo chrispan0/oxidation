@@ -21,7 +21,7 @@ index bb7ebd7..fc3385f 100644
      Sub(Box<Expr>, Box<Expr>),
      Mul(Box<Expr>, Box<Expr>),
 diff --git a/src/interp.rs b/src/interp.rs
-index 1f5266f..ca7ccd1 100644
+index 1f5266f..301f129 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
 @@ -8,6 +8,66 @@
@@ -2951,7 +2951,18 @@ index 1f5266f..ca7ccd1 100644
              }
              "sin" | "cos" | "atan2" | "log" | "exp" | "sqrt" | "int" => {
                  let x = self.eval(&args[0])?.to_num();
-@@ -1452,10 +3057,17 @@
+@@ -1393,7 +2998,9 @@
+                 let n = match name {
+                     "sin" => x.sin(),
+                     "cos" => x.cos(),
+-                    "atan2" => y.atan2(x),
++                    // awk atan2(y, x): the first argument is y,
++                    // the second x (x here is args[0], y args[1])
++                    "atan2" => x.atan2(y),
+                     "log" => x.ln(),
+                     "exp" => x.exp(),
+                     "sqrt" => x.sqrt(),
+@@ -1452,10 +3059,17 @@
                  Ok(Value::str(self.conv_str(&v).to_uppercase()))
              }
              "match" => {
@@ -2972,7 +2983,7 @@ index 1f5266f..ca7ccd1 100644
                      Ok(Value::num(self.match_start as f64 + 1.0))
                  } else {
                      self.match_start = 0;
-@@ -1568,21 +3180,52 @@
+@@ -1568,21 +3182,52 @@
                  let existed = match &args[0] {
                      Expr::Index(arr, sub) => match &**arr {
                          Expr::Var(n) if self.arrays.contains_key(n) => {
@@ -3030,7 +3041,7 @@ index 1f5266f..ca7ccd1 100644
                          _ => "untyped",
                      },
                      Value::Scalar(sc) if sc.numval => "number",
-@@ -1595,7 +3238,13 @@
+@@ -1595,7 +3240,13 @@
                  if args.len() != 1 {
                      return Err(format!("isarray: expected 1 argument, got {}", args.len()));
                  }
@@ -3045,7 +3056,7 @@ index 1f5266f..ca7ccd1 100644
                  Ok(Value::num(if v.is_array() { 1.0 } else { 0.0 }))
              }
              "systime" => {
-@@ -1752,7 +3401,212 @@
+@@ -1752,7 +3403,212 @@
          }
      }
  
@@ -3259,7 +3270,7 @@ index 1f5266f..ca7ccd1 100644
      fn builtin_gensub(&mut self, args: &[Expr]) -> Result<Value, String> {
          if args.len() < 3 || args.len() > 4 {
              return Err(format!(
-@@ -1760,41 +3614,147 @@
+@@ -1760,41 +3616,147 @@
                  args.len()
              ));
          }
@@ -3435,7 +3446,7 @@ index 1f5266f..ca7ccd1 100644
          Ok(Value::str(out))
      }
  
-@@ -1819,7 +3779,7 @@
+@@ -1819,7 +3781,7 @@
          } else {
              src_name.clone()
          };
@@ -3444,7 +3455,7 @@ index 1f5266f..ca7ccd1 100644
          let mut entries: Vec<(String, Value)> = src
              .borrow()
              .iter()
-@@ -1832,7 +3792,7 @@
+@@ -1832,7 +3794,7 @@
              // asorti: the index strings become the values of the result
              entries.sort_by(|a, b| a.0.cmp(&b.0));
          }
@@ -3453,7 +3464,7 @@ index 1f5266f..ca7ccd1 100644
          dst.borrow_mut().clear();
          for (i, (k, v)) in entries.into_iter().enumerate() {
              let out = if name == "asort" { v } else { Value::str(k) };
-@@ -1841,19 +3801,201 @@
+@@ -1841,19 +3803,201 @@
          Ok(Value::num(n as f64))
      }
  
@@ -3667,7 +3678,7 @@ index 1f5266f..ca7ccd1 100644
  }
  
  fn default_print() -> Stmt {
-@@ -1863,6 +4005,15 @@
+@@ -1863,6 +4007,15 @@
  /// Sentinel error: stdout went away (broken pipe). Reported as a silent
  /// successful exit, the way every Unix filter behaves when piped into `head`.
  const BROKEN_PIPE: &str = "\u{1}broken-pipe\u{1}";
@@ -3683,7 +3694,7 @@ index 1f5266f..ca7ccd1 100644
  
  /// True when stdout is a terminal, so output must be flushed per record.
  fn stdout_is_tty() -> bool {
-@@ -1870,12 +4021,21 @@
+@@ -1870,12 +4023,21 @@
      std::io::stdout().is_terminal()
  }
  
@@ -3711,7 +3722,7 @@ index 1f5266f..ca7ccd1 100644
      let b = repl.as_bytes();
      let mut i = 0;
      while i < b.len() {
-@@ -1892,8 +4052,10 @@
+@@ -1892,8 +4054,10 @@
                  continue;
              }
              if groups && n.is_ascii_digit() {
@@ -3724,7 +3735,7 @@ index 1f5266f..ca7ccd1 100644
                  }
                  i += 2;
                  continue;
-@@ -1912,7 +4074,6 @@
+@@ -1912,7 +4076,6 @@
          out.push_str(std::str::from_utf8(&b[i..i + ch_len]).unwrap_or("?"));
          i += ch_len;
      }
@@ -3732,7 +3743,7 @@ index 1f5266f..ca7ccd1 100644
  }
  
  /// Targets that gsub/sub may write back to.
-@@ -1958,29 +4119,112 @@
+@@ -1958,29 +4121,112 @@
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -3850,7 +3861,7 @@ index 1f5266f..ca7ccd1 100644
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +4232,7 @@
+@@ -1988,7 +4234,7 @@
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -3859,7 +3870,7 @@ index 1f5266f..ca7ccd1 100644
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +4241,8 @@
+@@ -1997,8 +4243,8 @@
          }
          cache.insert(pat, built.clone());
          match built {
@@ -3870,7 +3881,7 @@ index 1f5266f..ca7ccd1 100644
          }
      })
  }
-@@ -2013,10 +4257,35 @@
+@@ -2013,10 +4259,35 @@
      if !n.is_finite() {
          return inf_str(n);
      }
@@ -3908,7 +3919,7 @@ index 1f5266f..ca7ccd1 100644
      }
  }
  
-@@ -2030,52 +4299,156 @@
+@@ -2030,52 +4301,156 @@
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {
@@ -4099,7 +4110,7 @@ index 1f5266f..ca7ccd1 100644
              continue;
          }
          let start = fi;
-@@ -2183,7 +4556,8 @@
+@@ -2183,7 +4558,8 @@
          }
          let val = &args[ai];
          ai += 1;
@@ -4109,7 +4120,7 @@ index 1f5266f..ca7ccd1 100644
              conv,
              val,
              width as usize,
-@@ -2195,15 +4569,15 @@
+@@ -2195,15 +4571,15 @@
              prec,
              convfmt,
          );
@@ -4130,7 +4141,7 @@ index 1f5266f..ca7ccd1 100644
      width: usize,
      left: bool,
      zero: bool,
-@@ -2212,7 +4586,7 @@
+@@ -2212,7 +4588,7 @@
      alt: bool,
      prec: Option<usize>,
      convfmt: &str,
@@ -4139,7 +4150,7 @@ index 1f5266f..ca7ccd1 100644
      if matches!(
          conv,
          b'd' | b'i'
-@@ -2231,17 +4605,13 @@
+@@ -2231,17 +4607,13 @@
      ) {
          let n = val.to_num();
          if !n.is_finite() {
@@ -4159,7 +4170,7 @@ index 1f5266f..ca7ccd1 100644
              let sign = if v < 0 {
                  "-"
              } else if plus {
-@@ -2251,40 +4621,62 @@
+@@ -2251,40 +4623,62 @@
              } else {
                  ""
              };
@@ -4247,7 +4258,7 @@ index 1f5266f..ca7ccd1 100644
          }
          b'f' | b'F' => {
              let n = val.to_num();
-@@ -2293,7 +4685,7 @@
+@@ -2293,7 +4687,7 @@
              if alt && !body.contains('.') {
                  body.push('.');
              }
@@ -4256,7 +4267,7 @@ index 1f5266f..ca7ccd1 100644
          }
          b'e' | b'E' => {
              let n = val.to_num();
-@@ -2302,50 +4694,120 @@
+@@ -2302,50 +4696,120 @@
              if alt {
                  body = force_dot_e(body, conv == b'E');
              }
@@ -4403,7 +4414,7 @@ index 1f5266f..ca7ccd1 100644
      }
  }
  
-@@ -2536,29 +4998,34 @@
+@@ -2536,29 +5000,34 @@
      out
  }
  
@@ -4479,19 +4490,19 @@ index 2cc29a0..ce9cc64 100644
          }
      }
  
-@@ -95,6 +102,12 @@
-         self.pos
-     }
+@@ -93,6 +100,12 @@
  
+     pub fn pos(&self) -> usize {
+         self.pos
++    }
++
 +    /// Whether the most recently returned token had whitespace
 +    /// (or a comment / line continuation) before it.
 +    pub fn spaced(&self) -> bool {
 +        self.spaced
-+    }
-+
-     fn peek(&self) -> Option<u8> {
-         self.src.get(self.pos).copied()
      }
+ 
+     fn peek(&self) -> Option<u8> {
 @@ -146,9 +159,12 @@
      fn next_tok(&mut self) -> Result<(Tok, usize), String> {
          if self.pending_newline {
@@ -4506,10 +4517,10 @@ index 2cc29a0..ce9cc64 100644
          let c = match self.peek() {
              None => return Ok((Tok::Eof, start_line)),
 diff --git a/src/parser.rs b/src/parser.rs
-index 8d4c63c..82b0da6 100644
+index 8d4c63c..b2e7a4d 100644
 --- a/src/parser.rs
 +++ b/src/parser.rs
-@@ -11,32 +11,41 @@
+@@ -11,32 +11,48 @@
      // in print args, bare `>` is redirect not comparison
      no_gt: bool,
      // token already read from the lexer but not yet consumed
@@ -4519,6 +4530,12 @@ index 8d4c63c..82b0da6 100644
 +    cur_spaced: bool,
 +    // user-defined function names, for the spaced-call check
 +    func_names: Vec<String>,
++    // names seen used as a variable/array so far in this
++    // parse, in source order: gawk rejects calling one at
++    // parse time (exit 1, nothing runs), while a name only
++    // ever called is a runtime fatal (exit 2). Function
++    // parameters seed the list for their body.
++    var_names: Vec<String>,
  }
  
  impl<'a> Parser<'a> {
@@ -4534,6 +4551,7 @@ index 8d4c63c..82b0da6 100644
              peeked: None,
 +            cur_spaced,
 +            func_names: Vec::new(),
++            var_names: Vec::new(),
          })
      }
  
@@ -4553,7 +4571,7 @@ index 8d4c63c..82b0da6 100644
          Ok(())
      }
  
-@@ -46,11 +55,11 @@
+@@ -46,11 +62,11 @@
  
      /// Look one token ahead without consuming it.
      fn peek(&mut self) -> Result<Tok, String> {
@@ -4567,7 +4585,7 @@ index 8d4c63c..82b0da6 100644
          Ok(t)
      }
  
-@@ -248,11 +257,27 @@
+@@ -248,10 +264,26 @@
              }
              Tok::Do => {
                  self.bump()?;
@@ -4584,7 +4602,7 @@ index 8d4c63c..82b0da6 100644
 +                // nested do-while body.
                  while matches!(self.cur, Tok::Newline) {
                      self.bump()?;
-                 }
++                }
 +                if self.cur == Tok::Semicolon
 +                    && !matches!(&*body, Stmt::Block(_) | Stmt::Empty | Stmt::DoWhile(..))
 +                {
@@ -4592,11 +4610,18 @@ index 8d4c63c..82b0da6 100644
 +                    while matches!(self.cur, Tok::Newline) {
 +                        self.bump()?;
 +                    }
-+                }
+                 }
                  self.eat(Tok::While)?;
                  self.eat(Tok::LParen)?;
-                 let cond = self.parse_expr()?;
-@@ -336,31 +361,26 @@
+@@ -303,6 +335,7 @@
+                     }
+                     _ => return Err(format!("line {}: expected array name", self.line)),
+                 };
++                self.note_var(&name);
+                 if self.cur == Tok::LBracket {
+                     self.bump()?;
+                     let mut idx = self.parse_expr()?;
+@@ -336,31 +369,28 @@
          // init
          let init = if self.cur == Tok::Semicolon {
              None
@@ -4642,13 +4667,15 @@ index 8d4c63c..82b0da6 100644
 +                }
 +                _ => return Err(format!("line {}: expected array", self.line)),
 +            };
++            self.note_var(&name);
++            self.note_var(&arr);
 +            self.eat(Tok::RParen)?;
 +            let body = Box::new(self.parse_statement()?);
 +            return Ok(Stmt::ForIn(vec![name], arr, body));
          } else {
              let e = self.parse_expr()?;
              Some(Box::new(Stmt::Expr(e)))
-@@ -383,60 +403,6 @@
+@@ -383,60 +413,6 @@
          Ok(Stmt::For(init, cond, step, body))
      }
  
@@ -4709,7 +4736,7 @@ index 8d4c63c..82b0da6 100644
      fn parse_print(&mut self, is_printf: bool) -> Result<Stmt, String> {
          self.bump()?; // print / printf
          let mut args = Vec::new();
-@@ -498,6 +464,56 @@
+@@ -498,6 +474,116 @@
          self.parse_assign()
      }
  
@@ -4743,7 +4770,67 @@ index 8d4c63c..82b0da6 100644
 +    /// result (`gsub(/o/, "0", "foo")` just returns the count),
 +    /// so the folded forms stay accepted. Arity is checked here
 +    /// too; the interpreter indexed args[1] unchecked.
++    /// Record a name used as a variable or array.
++    fn note_var(&mut self, name: &str) {
++        if !self.var_names.iter().any(|v| v == name) {
++            self.var_names.push(name.to_string());
++        }
++    }
++
++    /// Record the base variable of a finished postfix
++    /// expression (`x`, `a[i]`); a call records nothing, so
++    /// `x(1)` alone stays a runtime unknown-function fatal
++    /// and a later `x = 3` does not retroactively make the
++    /// earlier call a parse error, as in gawk.
++    fn note_postfix_var(&mut self, e: &Expr) {
++        match e {
++            Expr::Var(name) => {
++                let name = name.clone();
++                self.note_var(&name);
++            }
++            Expr::Index(inner, _) => self.note_postfix_var(inner),
++            Expr::PostInc(inner) | Expr::PostDec(inner) => {
++                self.note_postfix_var(inner)
++            }
++            _ => {}
++        }
++    }
++
 +    fn validate_call(&self, name: &str, args: &[Expr]) -> Result<(), String> {
++        // Calling a name already used as a variable/array
++        // (or a special variable, or a parameter of the
++        // enclosing function) is a parse error in gawk:
++        // exit 1 before anything runs. Checked after the
++        // arguments parse, so `x(x)` is caught too. Built-in
++        // names are exempt; they dispatch as built-ins.
++        if !is_builtin_fn(name)
++            && (is_special_var_name(name)
++                || self.var_names.iter().any(|v| v == name))
++        {
++            return Err(format!(
++                "line {}: attempt to use non-function `{}' in function call",
++                self.line, name
++            ));
++        }
++        // Math built-ins take a fixed argument count; gawk
++        // rejects any other count at parse time. (The
++        // interpreter indexed args[0] unchecked, so `sin()`
++        // panicked, and `atan2(1)` silently used 0.)
++        let math_arity = match name {
++            "atan2" => Some(2),
++            "sin" | "cos" | "log" | "exp" | "sqrt" | "int" => Some(1),
++            _ => None,
++        };
++        if let Some(want) = math_arity
++            && args.len() != want
++        {
++            return Err(format!(
++                "line {}: {} is invalid as number of arguments for {}",
++                self.line,
++                args.len(),
++                name
++            ));
++        }
 +        if name == "sub" || name == "gsub" {
 +            if args.len() < 2 || args.len() > 3 {
 +                return Err(format!(
@@ -4766,7 +4853,7 @@ index 8d4c63c..82b0da6 100644
      /// Right-associative assignment below ternary.
      fn parse_assign(&mut self) -> Result<Expr, String> {
          let lhs = self.parse_ternary()?;
-@@ -511,6 +527,9 @@
+@@ -511,6 +597,9 @@
              Tok::PowAssign => 6,
              _ => return Ok(lhs),
          };
@@ -4776,7 +4863,12 @@ index 8d4c63c..82b0da6 100644
          self.bump()?;
          let rhs = self.parse_assign()?;
          let e = match op {
-@@ -573,7 +592,7 @@
+@@ -569,11 +658,12 @@
+             Tok::Ident(name) => {
+                 let n = name.clone();
+                 self.bump()?;
++                self.note_var(&n);
+                 Ok(Expr::Var(n))
              }
              Tok::Dollar => {
                  self.bump()?;
@@ -4785,7 +4877,15 @@ index 8d4c63c..82b0da6 100644
                  Ok(Expr::Field(Box::new(f)))
              }
              _ => Ok(Expr::Var("$0".into())),
-@@ -747,6 +766,25 @@
+@@ -634,6 +724,7 @@
+                         }
+                         _ => return Err(format!("line {}: expected array name", self.line)),
+                     };
++                    self.note_var(&arr);
+                     e = Expr::InArray(Box::new(e), arr);
+                 }
+                 _ => break,
+@@ -747,6 +838,25 @@
      }
  
      fn parse_pow(&mut self) -> Result<Expr, String> {
@@ -4811,7 +4911,7 @@ index 8d4c63c..82b0da6 100644
          let e = self.parse_unary()?;
          if self.cur == Tok::Caret || self.cur == Tok::StarStar {
              self.bump()?;
-@@ -759,6 +797,14 @@
+@@ -759,6 +869,14 @@
  
      fn parse_unary(&mut self) -> Result<Expr, String> {
          match self.cur {
@@ -4826,7 +4926,7 @@ index 8d4c63c..82b0da6 100644
              Tok::Minus => {
                  self.bump()?;
                  let e = self.parse_unary()?;
-@@ -766,16 +812,23 @@
+@@ -766,16 +884,23 @@
              }
              Tok::Plus => {
                  self.bump()?;
@@ -4851,7 +4951,7 @@ index 8d4c63c..82b0da6 100644
                  Ok(Expr::PreDec(Box::new(e)))
              }
              _ => self.parse_postfix(),
-@@ -783,10 +836,20 @@
+@@ -783,10 +908,20 @@
      }
  
      fn parse_postfix(&mut self) -> Result<Expr, String> {
@@ -4873,7 +4973,7 @@ index 8d4c63c..82b0da6 100644
                      self.bump()?;
                      let mut idx = self.parse_expr()?;
                      if self.cur == Tok::Comma {
-@@ -802,6 +865,9 @@
+@@ -802,6 +937,9 @@
                  }
                  Tok::LParen => {
                      if let Expr::Var(name) = &e {
@@ -4883,7 +4983,7 @@ index 8d4c63c..82b0da6 100644
                          let name = name.clone();
                          self.bump()?;
                          let mut args = Vec::new();
-@@ -816,16 +882,23 @@
+@@ -816,23 +954,74 @@
                              }
                          }
                          self.eat(Tok::RParen)?;
@@ -4909,10 +5009,13 @@ index 8d4c63c..82b0da6 100644
                      self.bump()?;
                      e = Expr::PostDec(Box::new(e));
                  }
-@@ -835,6 +908,49 @@
+                 _ => break,
+             }
+         }
++        self.note_postfix_var(&e);
          Ok(e)
-     }
- 
++    }
++
 +    /// The operand of `$`: `$2++`, `$i++`, `$NF++`, `$a[1]++` and
 +    /// `$f()++` increment the field, not the index (gawk), so the
 +    /// operand must not consume a trailing postfix `++`/`--` --
@@ -4954,12 +5057,10 @@ index 8d4c63c..82b0da6 100644
 +                self.parse_postfix_tail(e, false)
 +            }
 +        }
-+    }
-+
+     }
+ 
      fn parse_primary(&mut self) -> Result<Expr, String> {
-         match std::mem::replace(&mut self.cur, Tok::Eof) {
-             Tok::Num(n) => {
-@@ -868,7 +984,7 @@
+@@ -868,7 +1057,7 @@
              }
              Tok::Dollar => {
                  self.bump()?;
@@ -4968,7 +5069,7 @@ index 8d4c63c..82b0da6 100644
                  Ok(Expr::Field(Box::new(field)))
              }
              Tok::LParen => {
-@@ -887,7 +1003,7 @@
+@@ -887,7 +1076,7 @@
                  }
                  self.no_gt = saved;
                  self.eat(Tok::RParen)?;
@@ -4977,7 +5078,7 @@ index 8d4c63c..82b0da6 100644
              }
              Tok::Getline => {
                  // getline [var] [< file | | cmd]
-@@ -920,44 +1036,6 @@
+@@ -920,44 +1109,6 @@
          }
      }
  
@@ -5022,7 +5123,7 @@ index 8d4c63c..82b0da6 100644
  }
  
  fn default_print() -> Stmt {
-@@ -968,10 +1046,49 @@
+@@ -968,8 +1119,47 @@
  pub fn parse_full(src: &str) -> Result<(Vec<FuncDef>, Program), String> {
      let (funcs, rest) = split_functions(src)?;
      let mut p = Parser::new(&rest)?;
@@ -5047,8 +5148,8 @@ index 8d4c63c..82b0da6 100644
 +        }
 +    }
      Ok((funcs, prog))
- }
- 
++}
++
 +/// First `next`/`nextfile` statement nested in `st`, if any.
 +fn find_next(st: &Stmt) -> Option<&'static str> {
 +    match st {
@@ -5067,12 +5168,10 @@ index 8d4c63c..82b0da6 100644
 +        Stmt::ForIn(_, _, body) => find_next(body),
 +        _ => None,
 +    }
-+}
-+
+ }
+ 
  /// Split out `function name(a,b) { ... }` definitions from program text.
- fn split_functions(src: &str) -> Result<(Vec<FuncDef>, String), String> {
-     let mut funcs: Vec<FuncDef> = Vec::new();
-@@ -992,6 +1109,16 @@
+@@ -992,6 +1182,16 @@
              break;
          }
      }
@@ -5089,15 +5188,16 @@ index 8d4c63c..82b0da6 100644
      // Walk tokens; when Function, parse a function from source slice
      let out_tokens_kept = String::new();
      let mut idx = 0usize;
-@@ -1058,6 +1185,7 @@
+@@ -1058,6 +1258,8 @@
              let end = tokens[body_end_tok].3;
              let body_src = &src[start..end];
              let mut bp = Parser::new(body_src)?;
 +            bp.func_names = func_names.clone();
++            bp.var_names = params.clone();
              let body = bp.parse_block_stmt()?;
              funcs.push(FuncDef {
                  name,
-@@ -1117,3 +1245,125 @@
+@@ -1117,3 +1319,150 @@
      // expose pos via a method - add to Lexer
      lx.pos()
  }
@@ -5181,6 +5281,31 @@ index 8d4c63c..82b0da6 100644
 +/// `Interp::call`. Unlike user functions they may be called
 +/// with a space before the `(` in gawk (`length (s)`), so the
 +/// spaced-call check must not read them as concatenation.
++/// Special variables: calling one (`NR(1)`, `ENVIRON(1)`)
++/// is the same parse error as calling any variable.
++fn is_special_var_name(name: &str) -> bool {
++    matches!(
++        name,
++        "NR" | "NF"
++            | "FNR"
++            | "FS"
++            | "OFS"
++            | "ORS"
++            | "RS"
++            | "FILENAME"
++            | "SUBSEP"
++            | "RSTART"
++            | "RLENGTH"
++            | "CONVFMT"
++            | "OFMT"
++            | "IGNORECASE"
++            | "ARGIND"
++            | "ARGC"
++            | "ARGV"
++            | "ENVIRON"
++    )
++}
++
 +fn is_builtin_fn(name: &str) -> bool {
 +    matches!(
 +        name,
