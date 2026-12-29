@@ -656,6 +656,32 @@ build_findutils() {
 # 11 pre-existing gawk mismatches identical before/after.
 # Crate tests 39/39. Binary size unchanged (2,556,808 B,
 # fat LTO).
+# A fifteenth step formats integral values through the
+# integer path instead of f64 `{:.0}` (push_int_str, used
+# by numeric subscripts, numeric concat operands, printed
+# integers and int_str): f64 precision formatting costs
+# ~230 ns against ~27 ns for the i64 form (measured on
+# BITSoc), and the conversion runs per numeric subscript,
+# which made a[i%997] assign/read 499 ms against 143 ms
+# for the same loop with a string subscript. An integral
+# f64 in [-2^63, 2^63) converts to i64 exactly with a
+# byte-identical decimal form; outside that range (and
+# for non-integral printf fallbacks) the f64 form is kept
+# exactly. 400k-iteration BEGIN loops, BITSoc host at
+# loadavg ~1.4-1.5, median of 7 interleaved runs, output
+# sha256 identical to gawk/before/after on 11 workloads:
+# numeric subscript assign/read 499 -> 290 ms (gawk 103,
+# still ~2.8x slower), numeric delete loop 506 -> 302
+# (157), numeric concat loop 225 -> 155 (91); controls
+# within load noise, still slower than gawk overall, no
+# parity claim. 147-case differential vs gawk 5.3.1
+# (numeric subscript/concat/print/sprintf forms across
+# 0, -0, 2^53, the i64 boundary, 1e21, fractions,
+# CONVFMT/OFMT, delete, for-in order, records): 0
+# regressions, before/after identical on every case, 10
+# pre-existing gawk mismatches identical before/after.
+# Crate tests 39/39. Binary size unchanged (2,556,808 B,
+# fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

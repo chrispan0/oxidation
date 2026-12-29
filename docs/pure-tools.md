@@ -694,6 +694,32 @@ Six layers, all recorded, none overstated:
   case; the 11 mismatches vs gawk are pre-existing and
   identical before/after. Crate tests 39/39. Binary size
   unchanged (2,556,808 B, fat LTO).
+  A fifteenth step formats integral values through the
+  integer path instead of f64 `{:.0}`: that conversion runs
+  per numeric subscript, numeric concat operand and printed
+  integer, and f64 precision formatting costs ~230 ns
+  against ~27 ns for the i64 form (measured on BITSoc),
+  which made numeric-subscript access several times slower
+  than the same access with a string subscript. An integral
+  f64 in [-2^63, 2^63) converts to i64 exactly with a
+  byte-identical decimal form; outside that range the f64
+  form is kept exactly, full-length digits included.
+  400,000-iteration `BEGIN` loops, BITSoc host at loadavg
+  ~1.4-1.5, median of 7 interleaved runs, output sha256
+  identical to gawk/before/after on 11 workloads: numeric
+  subscript assign/read (`a[i%997]`) 499 -> 290 ms (gawk
+  103), numeric delete loop 506 -> 302 (157), numeric
+  concat loop 225 -> 155 (91); string-subscript, concat,
+  gsub, function-call and empty/sum controls within load
+  noise, still slower than gawk on every workload except
+  sprintf `%d`, no parity claim. A 147-case differential
+  vs gawk 5.3.1 (numeric subscript/concat/print/sprintf
+  forms across 0, -0, 2^53, the i64 boundary, 1e21,
+  fractions, CONVFMT/OFMT, delete, `for (k in a)` order,
+  records) has 0 regressions and before/after identical
+  on every case; the 10 mismatches vs gawk are
+  pre-existing and identical before/after. Crate tests
+  39/39. Binary size unchanged (2,556,808 B, fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
