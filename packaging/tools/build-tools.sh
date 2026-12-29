@@ -817,6 +817,26 @@ build_findutils() {
 # pre-existing (rand sequence) and identical before/after.
 # Crate tests 39/39. Binary 2,556,808 -> 2,552,712 B
 # (fat LTO).
+# A twentieth step fixes spaced concatenation: the parser
+# read any `name (` as a call, so the split-join idiom
+# `out=out (i>1?"-":"") parts[i]` failed with "unknown
+# function out". The lexer now records whether a token had
+# whitespace (or a comment / line continuation) before it,
+# and a spaced `name (` is a call only for a built-in
+# (`length (s)` still calls, as in gawk), a parse error
+# for a user function (gawk rejects `f (x)`), and
+# concatenation otherwise. The `for` init now parses as a
+# full expression (only `for (k in a)` is special), so
+# concat in the init works too; the two dead for-init
+# helper parsers are removed. A 90-case differential vs
+# gawk 5.3.1 (split-join, concat/ternary, spaced and
+# unspaced built-in/user/variable/unknown names, tab and
+# line-continuation spacing, function bodies, for loops):
+# 88 cases match gawk on stdout+exit, 31 previously
+# failing cases now match, 0 regressions; the 2 remaining
+# mismatches are pre-existing and unchanged (exit code
+# for calling a variable, atan2 argument order). Crate
+# tests 39/39. Binary 2,552,712 -> 2,548,616 B (fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

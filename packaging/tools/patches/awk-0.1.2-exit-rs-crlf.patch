@@ -4454,11 +4454,120 @@ index 1f5266f..ca7ccd1 100644
      }
  }
  
+diff --git a/src/lexer.rs b/src/lexer.rs
+index 2cc29a0..ce9cc64 100644
+--- a/src/lexer.rs
++++ b/src/lexer.rs
+@@ -74,6 +74,12 @@
+     pending_newline: bool,
+     // whether a `/` at the current position starts a regex literal
+     prev_regex_ok: bool,
++    // whether the most recently returned token was preceded by
++    // whitespace, a comment or a backslash-newline continuation.
++    // awk is whitespace-sensitive here: `x (y)` concatenates,
++    // `x(y)` calls, and a user function may not be called with
++    // a space before the `(` (built-ins may).
++    spaced: bool,
+ }
+ 
+ impl<'a> Lexer<'a> {
+@@ -84,6 +90,7 @@
+             line: 1,
+             pending_newline: false,
+             prev_regex_ok: true,
++            spaced: false,
+         }
+     }
+ 
+@@ -95,6 +102,12 @@
+         self.pos
+     }
+ 
++    /// Whether the most recently returned token had whitespace
++    /// (or a comment / line continuation) before it.
++    pub fn spaced(&self) -> bool {
++        self.spaced
++    }
++
+     fn peek(&self) -> Option<u8> {
+         self.src.get(self.pos).copied()
+     }
+@@ -146,9 +159,12 @@
+     fn next_tok(&mut self) -> Result<(Tok, usize), String> {
+         if self.pending_newline {
+             self.pending_newline = false;
++            self.spaced = true;
+             return Ok((Tok::Newline, self.line));
+         }
++        let before_ws = self.pos;
+         self.skip_ws_and_comments();
++        self.spaced = self.pos != before_ws;
+         let start_line = self.line;
+         let c = match self.peek() {
+             None => return Ok((Tok::Eof, start_line)),
 diff --git a/src/parser.rs b/src/parser.rs
-index 8d4c63c..d249107 100644
+index 8d4c63c..82b0da6 100644
 --- a/src/parser.rs
 +++ b/src/parser.rs
-@@ -248,10 +248,26 @@
+@@ -11,32 +11,41 @@
+     // in print args, bare `>` is redirect not comparison
+     no_gt: bool,
+     // token already read from the lexer but not yet consumed
+-    peeked: Option<(Tok, usize)>,
++    peeked: Option<(Tok, usize, bool)>,
++    // whether `cur` had whitespace before it (see Lexer::spaced)
++    cur_spaced: bool,
++    // user-defined function names, for the spaced-call check
++    func_names: Vec<String>,
+ }
+ 
+ impl<'a> Parser<'a> {
+     pub fn new(src: &'a str) -> Result<Self, String> {
+         let mut lx = Lexer::new(src);
+         let (cur, line) = lx.next()?;
++        let cur_spaced = lx.spaced();
+         Ok(Parser {
+             lx,
+             cur,
+             line,
+             no_gt: false,
+             peeked: None,
++            cur_spaced,
++            func_names: Vec::new(),
+         })
+     }
+ 
+     /// Advance to the next token, preferring an already peeked one.
+     fn advance(&mut self) -> Result<(), String> {
+-        if let Some((t, l)) = self.peeked.take() {
++        if let Some((t, l, s)) = self.peeked.take() {
+             self.cur = t;
+             self.line = l;
++            self.cur_spaced = s;
+             return Ok(());
+         }
+         let (t, l) = self.lx.next()?;
+         self.cur = t;
+         self.line = l;
++        self.cur_spaced = self.lx.spaced();
+         Ok(())
+     }
+ 
+@@ -46,11 +55,11 @@
+ 
+     /// Look one token ahead without consuming it.
+     fn peek(&mut self) -> Result<Tok, String> {
+-        if let Some((t, _)) = &self.peeked {
++        if let Some((t, _, _)) = &self.peeked {
+             return Ok(t.clone());
+         }
+         let (t, l) = self.lx.next()?;
+-        self.peeked = Some((t.clone(), l));
++        self.peeked = Some((t.clone(), l, self.lx.spaced()));
+         Ok(t)
+     }
+ 
+@@ -248,11 +257,27 @@
              }
              Tok::Do => {
                  self.bump()?;
@@ -4475,7 +4584,7 @@ index 8d4c63c..d249107 100644
 +                // nested do-while body.
                  while matches!(self.cur, Tok::Newline) {
                      self.bump()?;
-+                }
+                 }
 +                if self.cur == Tok::Semicolon
 +                    && !matches!(&*body, Stmt::Block(_) | Stmt::Empty | Stmt::DoWhile(..))
 +                {
@@ -4483,47 +4592,148 @@ index 8d4c63c..d249107 100644
 +                    while matches!(self.cur, Tok::Newline) {
 +                        self.bump()?;
 +                    }
-                 }
++                }
                  self.eat(Tok::While)?;
                  self.eat(Tok::LParen)?;
-@@ -388,6 +404,9 @@
-         loop {
-             match &self.cur {
-                 Tok::LBracket => {
-+                    if !matches!(e, Expr::Var(_) | Expr::Index(..)) {
-+                        return Err(format!("line {}: syntax error", self.line));
-+                    }
-                     self.bump()?;
-                     let mut idx = self.parse_expr()?;
-                     if self.cur == Tok::Comma {
-@@ -418,16 +437,23 @@
-                             }
-                         }
-                         self.eat(Tok::RParen)?;
-+                        self.validate_call(&name, &args)?;
-                         e = Expr::Call(name, args);
-                     } else {
-                         break;
-                     }
-                 }
-                 Tok::Inc => {
-+                    if !is_lvalue(&e) {
-+                        return Err(format!("line {}: syntax error", self.line));
-+                    }
-                     self.bump()?;
-                     e = Expr::PostInc(Box::new(e));
-                 }
-                 Tok::Dec => {
-+                    if !is_lvalue(&e) {
-+                        return Err(format!("line {}: syntax error", self.line));
-+                    }
-                     self.bump()?;
-                     e = Expr::PostDec(Box::new(e));
-                 }
-@@ -498,6 +524,35 @@
+                 let cond = self.parse_expr()?;
+@@ -336,31 +361,26 @@
+         // init
+         let init = if self.cur == Tok::Semicolon {
+             None
+-        } else if let Tok::Ident(name) = &self.cur {
+-            // could be for (i in arr)
+-            let name = name.clone();
+-            let save_line = self.line;
+-            self.bump()?;
+-            if self.cur == Tok::In {
+-                self.bump()?;
+-                let arr = match std::mem::replace(&mut self.cur, Tok::Eof) {
+-                    Tok::Ident(a) => {
+-                        self.bump()?;
+-                        a
+-                    }
+-                    _ => return Err(format!("line {}: expected array", self.line)),
+-                };
+-                self.eat(Tok::RParen)?;
+-                let body = Box::new(self.parse_statement()?);
+-                return Ok(Stmt::ForIn(vec![name], arr, body));
+-            }
+-            // re-parse as expression: we already consumed ident - rebuild
+-            let mut e = Expr::Var(name);
+-            e = self.parse_postfix_after_ident(e)?;
+-            e = self.parse_bin_rhs(0, e)?;
+-            let e = Stmt::Expr(e);
+-            let _ = save_line;
+-            Some(Box::new(e))
++        } else if matches!(self.cur, Tok::Ident(_)) && self.peek()? == Tok::In {
++            // for (i in arr); anything else starting with an
++            // identifier is a full expression below, so concat
++            // and comparisons in the init parse as elsewhere
++            let name = match &self.cur {
++                Tok::Ident(s) => s.clone(),
++                _ => unreachable!(),
++            };
++            self.bump()?; // ident
++            self.bump()?; // in
++            let arr = match std::mem::replace(&mut self.cur, Tok::Eof) {
++                Tok::Ident(a) => {
++                    self.bump()?;
++                    a
++                }
++                _ => return Err(format!("line {}: expected array", self.line)),
++            };
++            self.eat(Tok::RParen)?;
++            let body = Box::new(self.parse_statement()?);
++            return Ok(Stmt::ForIn(vec![name], arr, body));
+         } else {
+             let e = self.parse_expr()?;
+             Some(Box::new(Stmt::Expr(e)))
+@@ -383,60 +403,6 @@
+         Ok(Stmt::For(init, cond, step, body))
+     }
+ 
+-    /// After seeing Ident in for-init, continue parsing postfix/binops.
+-    fn parse_postfix_after_ident(&mut self, mut e: Expr) -> Result<Expr, String> {
+-        loop {
+-            match &self.cur {
+-                Tok::LBracket => {
+-                    self.bump()?;
+-                    let mut idx = self.parse_expr()?;
+-                    if self.cur == Tok::Comma {
+-                        let mut list = vec![idx];
+-                        while self.cur == Tok::Comma {
+-                            self.bump()?;
+-                            list.push(self.parse_expr()?);
+-                        }
+-                        idx = Expr::Sublist(list);
+-                    }
+-                    self.eat(Tok::RBracket)?;
+-                    e = Expr::Index(Box::new(e), Box::new(idx));
+-                }
+-                Tok::LParen => {
+-                    // call - only if e is Var
+-                    if let Expr::Var(name) = &e {
+-                        let name = name.clone();
+-                        self.bump()?;
+-                        let mut args = Vec::new();
+-                        if self.cur != Tok::RParen {
+-                            loop {
+-                                args.push(self.parse_expr()?);
+-                                if self.cur == Tok::Comma {
+-                                    self.bump()?;
+-                                } else {
+-                                    break;
+-                                }
+-                            }
+-                        }
+-                        self.eat(Tok::RParen)?;
+-                        e = Expr::Call(name, args);
+-                    } else {
+-                        break;
+-                    }
+-                }
+-                Tok::Inc => {
+-                    self.bump()?;
+-                    e = Expr::PostInc(Box::new(e));
+-                }
+-                Tok::Dec => {
+-                    self.bump()?;
+-                    e = Expr::PostDec(Box::new(e));
+-                }
+-                _ => break,
+-            }
+-        }
+-        Ok(e)
+-    }
+-
+     fn parse_print(&mut self, is_printf: bool) -> Result<Stmt, String> {
+         self.bump()?; // print / printf
+         let mut args = Vec::new();
+@@ -498,6 +464,56 @@
          self.parse_assign()
      }
  
++    /// Decide a `name (` tail. With no space it is a call.
++    /// With a space, gawk still calls a built-in (`length (s)`),
++    /// rejects a user function (`f (x)` is an error), and
++    /// otherwise reads it as concatenation: `out (i>1?"-":"")`
++    /// joins `out` with the parenthesised value, it does not
++    /// call `out`. Returns Ok(true) for a call, Ok(false) to
++    /// leave the `(` for concatenation, Err for a spaced user
++    /// function call.
++    fn spaced_call(&self, name: &str) -> Result<bool, String> {
++        if !self.cur_spaced || is_builtin_fn(name) {
++            return Ok(true);
++        }
++        if self.func_names.iter().any(|f| f == name) {
++            return Err(format!(
++                "line {}: function `{}` called with space between name and `(`, or used as a variable or an array",
++                self.line, name
++            ));
++        }
++        Ok(false)
++    }
++
 +    /// Validate a parsed call. `sub`/`gsub` write back through
 +    /// their third argument, so gawk rejects a non-changeable
 +    /// one at parse time (`gsub(/o/, "0", s = "foo")`, `x++`,
@@ -4556,7 +4766,7 @@ index 8d4c63c..d249107 100644
      /// Right-associative assignment below ternary.
      fn parse_assign(&mut self) -> Result<Expr, String> {
          let lhs = self.parse_ternary()?;
-@@ -511,6 +566,9 @@
+@@ -511,6 +527,9 @@
              Tok::PowAssign => 6,
              _ => return Ok(lhs),
          };
@@ -4566,7 +4776,7 @@ index 8d4c63c..d249107 100644
          self.bump()?;
          let rhs = self.parse_assign()?;
          let e = match op {
-@@ -573,7 +631,7 @@
+@@ -573,7 +592,7 @@
              }
              Tok::Dollar => {
                  self.bump()?;
@@ -4575,7 +4785,7 @@ index 8d4c63c..d249107 100644
                  Ok(Expr::Field(Box::new(f)))
              }
              _ => Ok(Expr::Var("$0".into())),
-@@ -747,6 +805,25 @@
+@@ -747,6 +766,25 @@
      }
  
      fn parse_pow(&mut self) -> Result<Expr, String> {
@@ -4601,7 +4811,7 @@ index 8d4c63c..d249107 100644
          let e = self.parse_unary()?;
          if self.cur == Tok::Caret || self.cur == Tok::StarStar {
              self.bump()?;
-@@ -759,6 +836,14 @@
+@@ -759,6 +797,14 @@
  
      fn parse_unary(&mut self) -> Result<Expr, String> {
          match self.cur {
@@ -4616,7 +4826,7 @@ index 8d4c63c..d249107 100644
              Tok::Minus => {
                  self.bump()?;
                  let e = self.parse_unary()?;
-@@ -766,16 +851,23 @@
+@@ -766,16 +812,23 @@
              }
              Tok::Plus => {
                  self.bump()?;
@@ -4641,7 +4851,7 @@ index 8d4c63c..d249107 100644
                  Ok(Expr::PreDec(Box::new(e)))
              }
              _ => self.parse_postfix(),
-@@ -783,10 +875,20 @@
+@@ -783,10 +836,20 @@
      }
  
      fn parse_postfix(&mut self) -> Result<Expr, String> {
@@ -4663,7 +4873,17 @@ index 8d4c63c..d249107 100644
                      self.bump()?;
                      let mut idx = self.parse_expr()?;
                      if self.cur == Tok::Comma {
-@@ -816,16 +918,23 @@
+@@ -802,6 +865,9 @@
+                 }
+                 Tok::LParen => {
+                     if let Expr::Var(name) = &e {
++                        if !self.spaced_call(name)? {
++                            break;
++                        }
+                         let name = name.clone();
+                         self.bump()?;
+                         let mut args = Vec::new();
+@@ -816,16 +882,23 @@
                              }
                          }
                          self.eat(Tok::RParen)?;
@@ -4689,12 +4909,10 @@ index 8d4c63c..d249107 100644
                      self.bump()?;
                      e = Expr::PostDec(Box::new(e));
                  }
-@@ -833,6 +942,49 @@
-             }
-         }
+@@ -835,6 +908,49 @@
          Ok(e)
-+    }
-+
+     }
+ 
 +    /// The operand of `$`: `$2++`, `$i++`, `$NF++`, `$a[1]++` and
 +    /// `$f()++` increment the field, not the index (gawk), so the
 +    /// operand must not consume a trailing postfix `++`/`--` --
@@ -4736,10 +4954,12 @@ index 8d4c63c..d249107 100644
 +                self.parse_postfix_tail(e, false)
 +            }
 +        }
-     }
- 
++    }
++
      fn parse_primary(&mut self) -> Result<Expr, String> {
-@@ -868,7 +1020,7 @@
+         match std::mem::replace(&mut self.cur, Tok::Eof) {
+             Tok::Num(n) => {
+@@ -868,7 +984,7 @@
              }
              Tok::Dollar => {
                  self.bump()?;
@@ -4748,7 +4968,7 @@ index 8d4c63c..d249107 100644
                  Ok(Expr::Field(Box::new(field)))
              }
              Tok::LParen => {
-@@ -887,7 +1039,7 @@
+@@ -887,7 +1003,7 @@
                  }
                  self.no_gt = saved;
                  self.eat(Tok::RParen)?;
@@ -4757,9 +4977,56 @@ index 8d4c63c..d249107 100644
              }
              Tok::Getline => {
                  // getline [var] [< file | | cmd]
-@@ -969,7 +1121,45 @@
+@@ -920,44 +1036,6 @@
+         }
+     }
+ 
+-    /// Continue binary parsing after an ident was already consumed in for-init.
+-    fn parse_bin_rhs(&mut self, min_prec: i32, lhs: Expr) -> Result<Expr, String> {
+-        let _ = min_prec;
+-        let e = self.parse_postfix_after_ident(lhs)?;
+-        // then continue with unary-level operators by feeding into full chain:
+-        // simplest: wrap back through cmp - not perfect but for-init is simple assigns
+-        let _ = e.clone();
+-        // re-enter at add level via a hack: put expression through parse_cmp-like
+-        // We'll just return and let caller use parse_expr-style:
+-        // Actually for-init after ident is usually `i = 0` or `i++` or `i = i + 1`
+-        // Handle assign ops here:
+-        match self.cur {
+-            Tok::Assign => {
+-                self.bump()?;
+-                let r = self.parse_expr()?;
+-                Ok(Expr::Assign(Box::new(e), Box::new(r)))
+-            }
+-            Tok::PlusAssign => {
+-                self.bump()?;
+-                let r = self.parse_expr()?;
+-                Ok(Expr::PlusAssign(Box::new(e), Box::new(r)))
+-            }
+-            Tok::MinusAssign => {
+-                self.bump()?;
+-                let r = self.parse_expr()?;
+-                Ok(Expr::MinusAssign(Box::new(e), Box::new(r)))
+-            }
+-            Tok::Inc => {
+-                self.bump()?;
+-                Ok(Expr::PostInc(Box::new(e)))
+-            }
+-            Tok::Dec => {
+-                self.bump()?;
+-                Ok(Expr::PostDec(Box::new(e)))
+-            }
+-            _ => Ok(e),
+-        }
+-    }
+ }
+ 
+ fn default_print() -> Stmt {
+@@ -968,10 +1046,49 @@
+ pub fn parse_full(src: &str) -> Result<(Vec<FuncDef>, Program), String> {
      let (funcs, rest) = split_functions(src)?;
      let mut p = Parser::new(&rest)?;
++    p.func_names = funcs.iter().map(|f| f.name.clone()).collect();
      let prog = p.parse_program()?;
 +    // gawk rejects next/nextfile directly in a BEGIN/END
 +    // action at parse time (nothing runs, exit 1); inside a
@@ -4780,8 +5047,8 @@ index 8d4c63c..d249107 100644
 +        }
 +    }
      Ok((funcs, prog))
-+}
-+
+ }
+ 
 +/// First `next`/`nextfile` statement nested in `st`, if any.
 +fn find_next(st: &Stmt) -> Option<&'static str> {
 +    match st {
@@ -4800,10 +5067,37 @@ index 8d4c63c..d249107 100644
 +        Stmt::ForIn(_, _, body) => find_next(body),
 +        _ => None,
 +    }
- }
- 
++}
++
  /// Split out `function name(a,b) { ... }` definitions from program text.
-@@ -1117,3 +1307,78 @@
+ fn split_functions(src: &str) -> Result<(Vec<FuncDef>, String), String> {
+     let mut funcs: Vec<FuncDef> = Vec::new();
+@@ -992,6 +1109,16 @@
+             break;
+         }
+     }
++    // User function names up front (a body may call a function
++    // defined later); the spaced-call check needs them while
++    // parsing bodies below.
++    let func_names: Vec<String> = tokens
++        .windows(2)
++        .filter_map(|w| match (&w[0].0, &w[1].0) {
++            (Tok::Function, Tok::Ident(s)) => Some(s.clone()),
++            _ => None,
++        })
++        .collect();
+     // Walk tokens; when Function, parse a function from source slice
+     let out_tokens_kept = String::new();
+     let mut idx = 0usize;
+@@ -1058,6 +1185,7 @@
+             let end = tokens[body_end_tok].3;
+             let body_src = &src[start..end];
+             let mut bp = Parser::new(body_src)?;
++            bp.func_names = func_names.clone();
+             let body = bp.parse_block_stmt()?;
+             funcs.push(FuncDef {
+                 name,
+@@ -1117,3 +1245,125 @@
      // expose pos via a method - add to Lexer
      lx.pos()
  }
@@ -4881,6 +5175,53 @@ index 8d4c63c..d249107 100644
 +        }
 +        _ => None,
 +    }
++}
++
++/// Built-in functions: the names the interpreter dispatches in
++/// `Interp::call`. Unlike user functions they may be called
++/// with a space before the `(` in gawk (`length (s)`), so the
++/// spaced-call check must not read them as concatenation.
++fn is_builtin_fn(name: &str) -> bool {
++    matches!(
++        name,
++        "length"
++            | "substr"
++            | "index"
++            | "split"
++            | "sub"
++            | "gsub"
++            | "gensub"
++            | "sprintf"
++            | "sin"
++            | "cos"
++            | "atan2"
++            | "log"
++            | "exp"
++            | "sqrt"
++            | "int"
++            | "rand"
++            | "srand"
++            | "tolower"
++            | "toupper"
++            | "match"
++            | "close"
++            | "system"
++            | "asort"
++            | "asorti"
++            | "and"
++            | "or"
++            | "xor"
++            | "lshift"
++            | "rshift"
++            | "compl"
++            | "strtonum"
++            | "typeof"
++            | "isarray"
++            | "systime"
++            | "strftime"
++            | "mktime"
++            | "getline"
++    )
 +}
 diff --git a/src/value.rs b/src/value.rs
 index 3e324db..cd11b9e 100644
