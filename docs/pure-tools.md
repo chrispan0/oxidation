@@ -665,6 +665,35 @@ Six layers, all recorded, none overstated:
   61 mismatches vs gawk are pre-existing and identical
   before/after. Crate tests 39/39. Binary +20,480 B
   (2,536,328 -> 2,556,808 B, fat LTO).
+  A fourteenth step replaces SipHash with a fast
+  deterministic FxHash-style hasher on the interpreter's
+  internal name maps (globals, arrays, aliases, funcs):
+  every variable read/write, array reference and function
+  call hashes a short identifier, and SipHash dominated
+  those paths after the allocation work above. The name
+  maps are never iterated, so their order is unobservable;
+  user array element maps keep the default hasher, so
+  `for (k in a)` order is unchanged (verified identical
+  before/after), and keys are program identifiers, not
+  input data. 400,000-line corpus / 400,000-iteration
+  `BEGIN` loops, BITSoc host at loadavg ~1.1-1.7, median
+  of 7 interleaved runs, output sha256 identical to
+  gawk/before/after on 43 workloads: `BEGIN` sum loop
+  116 -> 69 ms (gawk 30), variable read 122 -> 70 (30),
+  empty loop 67 -> 48 (25), one-parameter call 243 -> 156
+  (64), two-extra-local call 477 -> 300 (91), concat loop
+  173 -> 143 (27), `index` loop 224 -> 180 (48), sprintf
+  loop 257 -> 182 (gawk 235), record printf fields
+  306 -> 295 (173), print fields 378 -> 348 (174);
+  empty-record/count controls flat, still slower than
+  gawk overall, no parity claim. A 187-case differential
+  vs gawk 5.3.1 (arithmetic/comparison grid, many-name
+  globals/arrays/functions, arity/extra-local/alias grid,
+  string builtins, records, errors, `for (k in a)` order)
+  has 0 regressions and before/after identical on every
+  case; the 11 mismatches vs gawk are pre-existing and
+  identical before/after. Crate tests 39/39. Binary size
+  unchanged (2,556,808 B, fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
