@@ -720,6 +720,40 @@ Six layers, all recorded, none overstated:
   on every case; the 10 mismatches vs gawk are
   pre-existing and identical before/after. Crate tests
   39/39. Binary size unchanged (2,556,808 B, fat LTO).
+  A sixteenth step makes `sub`/`gsub` allocation-light: a
+  constant pattern and a literal replacement borrow from the
+  AST, a plain variable or literal field target borrows its
+  string form in place, the result builds into a reusable
+  buffer with the replacement expanded in place (no String
+  per match), and a plain-literal pattern takes the
+  substring path used for matching instead of the regex
+  engine. The old path cloned the pattern, replacement,
+  target expression, target value and its string form on
+  every call, so even a no-match `gsub` cost several
+  allocations; evaluation order, scalar typing, errors and
+  the count-0-no-assign rule are unchanged, and non-literal
+  patterns keep the regex engine iterated exactly as
+  `replace_all` did, empty matches included. 400,000-
+  iteration `BEGIN` loops / 400,000-line corpus, BITSoc
+  host at loadavg ~1.2-1.6, median of 7 interleaved runs,
+  output sha256 identical to gawk/before/after on 15
+  workloads: `gsub(/foo/,"qux",t)` 684 -> 434 ms (gawk
+  290), no-match `gsub` 367 -> 201 (99), constant-target
+  `gsub` 456 -> 194 (gawk 247), `sub` 483 -> 297 (157),
+  regex `gsub(/[0-9]+/,...)` 745 -> 554 (gawk 622),
+  `&`-replacement `gsub` 580 -> 350 (257), field-target
+  `gsub` 699 -> 490 (300), record `gsub` 579 -> 329 (266);
+  gensub/match/function/concat/subscript/sum/empty controls
+  within load noise, still slower than gawk on the literal
+  workloads above, no parity claim. A 577-case differential
+  vs gawk 5.3.1 (pattern/string/replacement grids incl.
+  empty matches and `&`/backslash forms, field/record/
+  subscript/special targets, IGNORECASE, alias/extra-local
+  targets, errors, general grid) has 0 regressions and
+  before/after identical on every case; the 12 mismatches
+  vs gawk are pre-existing and identical before/after.
+  Crate tests 39/39. Binary size unchanged (2,556,808 B,
+  fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
