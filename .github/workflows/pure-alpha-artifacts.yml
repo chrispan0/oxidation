@@ -148,6 +148,21 @@ jobs:
             --target x86_64-unknown-linux-musl \
             --features oxidation-contain/https,oxidation-wpa/transport,oxpkg/https
 
+      # Live installer payload: Rust UEFI bootloader (written
+      # to the target ESP by the hub installer) and static
+      # mke2fs (documented C exception, live initramfs only,
+      # stripped from the installed root). pure-build-vm.sh
+      # fails closed without both.
+      - name: Build oxidation-boot.efi (UEFI) and static mke2fs
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-uefi
+          (cd boot/oxidation-boot && cargo build --release --locked \
+            --target x86_64-unknown-uefi)
+          ls -lh boot/oxidation-boot/target/x86_64-unknown-uefi/release/oxidation-boot.efi
+          CC=x86_64-linux-musl-gcc OUT="$RUNNER_TEMP/installer-build" \
+            packaging/installer/build-mke2fs.sh
+
       # Pinned third-party base-system binaries, built by the same
       # packaging scripts shared with the VM builder: uutils coreutils
       # (full feat_os_unix_musl applet set) and brush as /bin/sh
@@ -262,6 +277,8 @@ jobs:
           OX_PURE_TOOLS_DIR="$RUNNER_TEMP/tools-build/bin" \
           OX_PURE_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
           OX_PURE_KERNEL_DIR="$RUNNER_TEMP/kernel-donor" \
+          OX_PURE_BOOT_EFI="$PWD/boot/oxidation-boot/target/x86_64-unknown-uefi/release/oxidation-boot.efi" \
+          OX_PURE_MKE2FS_BIN="$RUNNER_TEMP/installer-build/mke2fs" \
           OX_PURE_OUT="$RUNNER_TEMP/pure-bundle" \
             scripts/pure-build-vm.sh
           if [[ "$INCLUDE_QCOW2" == "true" ]]; then

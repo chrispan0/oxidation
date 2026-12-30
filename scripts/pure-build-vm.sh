@@ -126,6 +126,21 @@
 #                         fallback for toolchain-less proof
 #                         builds; it is labelled in the build
 #                         output and is not a shipped image.
+#   OX_PURE_BOOT_EFI      prebuilt Rust UEFI bootloader
+#                         (oxidation-boot.efi, built in
+#                         boot/oxidation-boot for
+#                         x86_64-unknown-uefi). Ships in the
+#                         live installer payload; the hub
+#                         installer writes it to the target ESP.
+#   OX_PURE_MKE2FS_BIN    prebuilt static mke2fs (packaging/
+#                         installer/build-mke2fs.sh). Documented
+#                         C exception: live initramfs only,
+#                         stripped from the installed root.
+#                         Without boot.efi + mke2fs the build
+#                         fails closed (a live image whose
+#                         Install choice cannot install is a
+#                         fake); OX_PURE_ALLOW_NO_INSTALLER=1 is
+#                         the explicit labelled fallback.
 #   OX_PURE_CA_BUNDLE     PEM CA bundle installed as
 #                         /etc/ssl/certs/ca-certificates.crt for
 #                         rustls-native-certs (registry HTTPS).
@@ -192,7 +207,7 @@ fi
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
   oxidation-netd oxctl oxpkg oxidation-contain-pull oxidation-wpa oxidation-backup \
-  oxidation-abupdate newuidmap newgidmap; do
+  oxidation-abupdate oxidation-pure-install newuidmap newgidmap; do
   [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
   desc=$(file -b "$BIN/$bin")
   case "$desc" in
@@ -405,6 +420,53 @@ ln -s oxctl "$ROOTFS/bin/sestatus"
 # /bin is the guest bin dir (usr/bin, usr/sbin, sbin symlink in).
 install -s -m 0755 "$BIN/oxidation-abupdate" "$ROOTFS/bin/oxidation-abupdate"
 echo "update: oxidation-abupdate ($(stat -c%s "$ROOTFS/bin/oxidation-abupdate") bytes installed, stripped)"
+# Installer: the hub TUI + scriptable CLI. It ships in the
+# live rootfs and is stripped from the installed root at
+# staging time (crates/oxidation-pure/src/install.rs), like
+# the payload and mke2fs below.
+install -s -m 0755 "$BIN/oxidation-pure-install" "$ROOTFS/bin/oxidation-pure-install"
+install_size=$(stat -c%s "$ROOTFS/bin/oxidation-pure-install")
+echo "installer: oxidation-pure-install ($install_size bytes installed, stripped)"
+if [ "$install_size" -gt "${OX_PURE_INSTALL_BUDGET_BYTES:-4000000}" ]; then
+  echo "FAIL: oxidation-pure-install $install_size bytes exceeds budget ${OX_PURE_INSTALL_BUDGET_BYTES:-4000000}" >&2
+  exit 1
+fi
+# Live installer payload: kernel + Rust bootloader copies the
+# hub writes to the target ESP, plus static mke2fs (C
+# exception, live only). The slot initramfs is generated from
+# the staged root at install time, so no second initramfs
+# copy ships. Fail closed without the payload: a live image
+# offering Install that cannot install is worse than no
+# image. OX_PURE_ALLOW_NO_INSTALLER=1 is the explicit
+# labelled fallback (wizard then offers live only).
+if [ -n "${OX_PURE_BOOT_EFI:-}" ] && [ -n "${OX_PURE_MKE2FS_BIN:-}" ]; then
+  [ -f "$OX_PURE_BOOT_EFI" ] || { echo "FAIL: OX_PURE_BOOT_EFI is not a file" >&2; exit 1; }
+  [ "$(head -c 2 "$OX_PURE_BOOT_EFI")" = "MZ" ] || {
+    echo "FAIL: OX_PURE_BOOT_EFI is not an EFI PE image (no MZ magic)" >&2; exit 1; }
+  desc=$(file -b "$OX_PURE_MKE2FS_BIN")
+  case "$desc" in
+    *"static-pie linked"*|*"statically linked"*) : ;;
+    *) echo "FAIL: mke2fs binary is not static: $desc" >&2; exit 1 ;;
+  esac
+  mkdir -p "$ROOTFS/usr/lib/oxidation/installer"
+  install -m 0644 "$OUT/vmlinuz" "$ROOTFS/usr/lib/oxidation/installer/vmlinuz"
+  install -m 0644 "$OX_PURE_BOOT_EFI" "$ROOTFS/usr/lib/oxidation/installer/oxidation-boot.efi"
+  install -s -m 0755 "$OX_PURE_MKE2FS_BIN" "$ROOTFS/bin/mke2fs"
+  mke2fs_size=$(stat -c%s "$ROOTFS/bin/mke2fs")
+  echo "installer payload: vmlinuz ($(stat -c%s "$ROOTFS/usr/lib/oxidation/installer/vmlinuz") bytes) + oxidation-boot.efi ($(stat -c%s "$ROOTFS/usr/lib/oxidation/installer/oxidation-boot.efi") bytes) + mke2fs ($mke2fs_size bytes, static, live only)"
+  if [ "$mke2fs_size" -gt "${OX_PURE_MKE2FS_BUDGET_BYTES:-1500000}" ]; then
+    echo "FAIL: mke2fs $mke2fs_size bytes exceeds budget ${OX_PURE_MKE2FS_BUDGET_BYTES:-1500000}" >&2
+    exit 1
+  fi
+elif [ "${OX_PURE_ALLOW_NO_INSTALLER:-0}" = "1" ]; then
+  echo "installer payload: NONE (EXPLICIT OX_PURE_ALLOW_NO_INSTALLER fallback; Install choice unavailable, live only)"
+else
+  echo "FAIL: live installer payload missing (OX_PURE_BOOT_EFI and OX_PURE_MKE2FS_BIN)" >&2
+  echo "Build them: (cd boot/oxidation-boot && cargo build --release --target x86_64-unknown-uefi)" >&2
+  echo "            OUT=output/installer packaging/installer/build-mke2fs.sh" >&2
+  echo "or set OX_PURE_ALLOW_NO_INSTALLER=1 for a live-only proof build." >&2
+  exit 1
+fi
 # /var backup/restore (docs/pure-var-backup.md): without this the
 # Pure rootfs ships no backup tool at all (oxctl has none).
 install -m 0755 "$BIN/oxidation-backup" "$ROOTFS/bin/oxidation-backup"
@@ -463,7 +525,7 @@ done
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
   oxidation-netd oxctl oxpkg oxidation-contain-pull oxidation-wpa oxidation-backup \
-  oxidation-abupdate newuidmap newgidmap; do
+  oxidation-abupdate oxidation-pure-install newuidmap newgidmap; do
   [ -x "$ROOTFS/bin/$bin" ] || {
     echo "FAIL: $bin is required but not installed in the rootfs" >&2
     exit 1
@@ -878,8 +940,12 @@ insmod iso9660
 insmod part_gpt
 insmod part_msdos
 search --no-floppy --file --set=root /boot/initrd.zst
-menuentry "Oxidation Pure (live alpha - install to disk not enabled)" {
+menuentry "Oxidation Pure (live / trial)" {
   linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0
+  initrd /boot/initrd.zst
+}
+menuentry "Oxidation Pure (install to disk)" {
+  linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0 ox.install=1
   initrd /boot/initrd.zst
 }
 menuentry "Oxidation Pure live alpha (rescue: SELinux permissive)" {
