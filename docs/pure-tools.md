@@ -331,6 +331,18 @@ Six layers, all recorded, none overstated:
   sparse (sparse files archive as regular files, contents
   identical), `--acls`, `--xattrs`, `--totals`, append/update/
   diff/delete modes (`-r`/`-u`/`-d`/`--delete`), `--occurrence`,
+  A third patch, `tar-root-extract.patch` (2026-12-29), came
+  from proving extraction as root against GNU tar 1.35:
+  ownership, setuid/setgid/sticky modes, hard/symlinks,
+  `--strip-components` and traversal refusal matched, but a
+  member extracted through a dir symlink (`bin -> usr/bin`,
+  then `bin/sh`) silently replaced the symlink with a real
+  directory because directory creation was deferred, and
+  `--no-same-permissions` was a no-op as root; both fixed,
+  0 regressions in the 30-case root differential. Extract
+  ownership uses the numeric uid/gid even when the header
+  carries owner names (GNU resolves names first);
+  `--numeric-owner` is therefore a no-op on extract.
   `--checkpoint`. The remaining differential differences are
   those missing modes/formats/codecs, fifo/device extraction,
   truncated-archive exit status, and help/version/error wording.

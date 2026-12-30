@@ -1159,7 +1159,8 @@ fi
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tar_patch_file="$script_dir/patches/tar-member-selection.patch"
 tar_patch_file2="$script_dir/patches/tar-gnu-compat.patch"
-for patch_file in "$tar_patch_file" "$tar_patch_file2"; do
+tar_patch_file3="$script_dir/patches/tar-root-extract.patch"
+for patch_file in "$tar_patch_file" "$tar_patch_file2" "$tar_patch_file3"; do
     if [ ! -f "$patch_file" ]; then
         echo "FAIL: missing tar patch: $patch_file" >&2
         exit 1
@@ -1170,9 +1171,19 @@ if ! command -v patch >/dev/null 2>&1; then
     echo "tar patch; in a rust:alpine builder: apk add patch)." >&2
     exit 1
 fi
+# A third patch (2026-12-29 root-extraction proof, differential
+# vs GNU tar 1.35 as uid 0): directory members are created
+# immediately (mode/owner/mtime still deferred) so a later
+# member through a dir symlink (bin -> usr/bin) resolves
+# instead of the symlink being silently replaced by a real
+# directory, dangling symlinks are never replaced as parent
+# components, and --no-same-permissions applies the umask even
+# as root. Root extraction otherwise matched GNU: ownership,
+# setuid/setgid/sticky modes, hard/symlinks, strip-components
+# and traversal refusal; fifo/device stay refused loudly.
 # The checkout above resets tracked files, so re-applying on a
 # reused source tree is idempotent.
-(cd "$SRC" && patch -p1 < "$tar_patch_file" && patch -p1 < "$tar_patch_file2")
+(cd "$SRC" && patch -p1 < "$tar_patch_file" && patch -p1 < "$tar_patch_file2" && patch -p1 < "$tar_patch_file3")
 cargo build --release --locked --manifest-path "$SRC/Cargo.toml" \
     --target "$TARGET" --bin tarapp
 
@@ -1191,7 +1202,7 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
     echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch +patches/uu_grep-$GREP_VERSION-literal-alternation.patch +patches/uu_grep-$GREP_VERSION-case-insensitive-literal.patch +patches/uu_grep-$GREP_VERSION-invert-word-literal.patch +patches/uu_grep-$GREP_VERSION-anchored-dotstar-literal.patch +patches/uu_grep-$GREP_VERSION-class-shape-literal.patch +patches/uu_grep-$GREP_VERSION-no-literal-class.patch +patches/uu_grep-$GREP_VERSION-overlapping-anchored-class.patch +patches/uu_grep-$GREP_VERSION-unanchored-class-nfa.patch +patches/uu_grep-$GREP_VERSION-large-count-class-nfa.patch +patches/uu_grep-$GREP_VERSION-unanchored-run-prefilter.patch +patches/uu_grep-$GREP_VERSION-same-set-run-count.patch +patches/uu_grep-$GREP_VERSION-option-order.patch)"
     echo "sed $SED_VERSION (sed, +patches/sed-$SED_VERSION-case-word-boundaries.patch)"
     echo "awk $AWK_VERSION (awk, hakuxyz/awk, +patches/awk-$AWK_VERSION-exit-rs-crlf.patch)"
-    echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar, +patches/tar-member-selection.patch +patches/tar-gnu-compat.patch)"
+    echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar, +patches/tar-member-selection.patch +patches/tar-gnu-compat.patch +patches/tar-root-extract.patch)"
 } > "$OUT/tools.pins"
 : > "$OUT/tools.sizes"
 total=0

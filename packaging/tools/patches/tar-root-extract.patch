@@ -1,0 +1,121 @@
+--- a/src/uu/tar/src/operations/extract.rs
++++ b/src/uu/tar/src/operations/extract.rs
+@@ -29,6 +29,7 @@
+     pub strip_components: usize,
+     pub to_stdout: bool,
+     pub preserve_permissions: bool,
++    pub no_same_permissions: bool,
+     pub keep_old_files: bool,
+     pub touch: bool,
+     pub absolute_names: bool,
+@@ -48,6 +49,7 @@
+             strip_components: 0,
+             to_stdout: false,
+             preserve_permissions: false,
++            no_same_permissions: false,
+             keep_old_files: false,
+             touch: false,
+             absolute_names: false,
+@@ -173,6 +175,17 @@
+ 
+         configure_entry(&mut entry, options);
+         if entry.header().entry_type() == EntryType::Directory {
++            // Create the directory now (permissions, ownership and
++            // mtime are still applied by the deferred unpack below,
++            // after its contents). GNU tar creates directories as it
++            // goes; deferring creation entirely breaks a later
++            // member extracted through a symlink to this directory
++            // (bin -> usr/bin, then bin/sh): the symlink dangles
++            // until the directory exists, and the member's parent
++            // handling replaced the symlink with a real directory,
++            // silently changing the tree. Creation is best-effort:
++            // the deferred unpack reports any real failure.
++            precreate_dir(&target, &dest_dir, options);
+             directories.push((target, dest_dir.clone(), entry));
+             continue;
+         }
+@@ -212,8 +225,10 @@
+ }
+ 
+ fn configure_entry<R: Read>(entry: &mut Entry<'_, R>, options: &ExtractOptions) {
+-    let root = super::is_root();
+-    let preserve = options.preserve_permissions || root;
++    // Root implies -p, but an explicit --no-same-permissions wins
++    // over both, as in GNU tar.
++    let preserve =
++        (options.preserve_permissions || super::is_root()) && !options.no_same_permissions;
+     entry.set_preserve_permissions(preserve);
+     entry.set_mask(if preserve { 0 } else { super::current_umask() });
+     entry.set_preserve_mtime(!options.touch);
+@@ -407,6 +422,34 @@
+     }
+ }
+ 
++/// Best-effort immediate creation of a directory member (see the
++/// call site). Never creates through a symlinked parent that
++/// escapes the destination (unless -P): the deferred unpack
++/// refuses such a member, and pre-creating would write outside.
++fn precreate_dir(target: &Path, dest_dir: &Path, options: &ExtractOptions) {
++    if target.symlink_metadata().is_ok() {
++        return;
++    }
++    if let Some(parent) = target.parent() {
++        if !parent.as_os_str().is_empty() {
++            if ensure_parent_dir(parent).is_err() {
++                return;
++            }
++            if !options.absolute_names {
++                match (
++                    std::fs::canonicalize(parent),
++                    std::fs::canonicalize(dest_dir),
++                ) {
++                    (Ok(canon_parent), Ok(canon_dest))
++                        if canon_parent.starts_with(&canon_dest) => {}
++                    _ => return,
++                }
++            }
++        }
++    }
++    let _ = std::fs::create_dir(target);
++}
++
+ /// Creates `parent` and any missing ancestors. A non-directory in
+ /// the way (a file where the archive has a directory) is replaced,
+ /// as GNU tar does; a symlink to a directory is left alone (the
+@@ -427,7 +470,15 @@
+         }
+         match prefix.symlink_metadata() {
+             Ok(metadata) if metadata.is_dir() => {}
+-            Ok(metadata) if metadata.file_type().is_symlink() && prefix.is_dir() => {}
++            // A symlink to a directory is used as-is; a dangling
++            // symlink is also left alone (its target directory may
++            // be created by a later member, and replacing it with a
++            // real directory silently changes the tree). The
++            // caller's canonical-path check refuses escapes, and a
++            // still-dangling parent fails the member loudly.
++            Ok(metadata)
++                if metadata.file_type().is_symlink()
++                    && (prefix.is_dir() || !prefix.exists()) => {}
+             Ok(_) => {
+                 std::fs::remove_file(&prefix)?;
+                 std::fs::create_dir(&prefix)?;
+@@ -456,7 +507,8 @@
+         }
+         let mut file = std::fs::File::create(target)?;
+         io::copy(entry, &mut file)?;
+-        let preserve = options.preserve_permissions || super::is_root();
++        let preserve = (options.preserve_permissions || super::is_root())
++            && !options.no_same_permissions;
+         let mask = if preserve { 0 } else { super::current_umask() };
+         let mut mode = mode & !mask;
+         if !preserve {
+--- a/src/uu/tar/src/tar.rs
++++ b/src/uu/tar/src/tar.rs
+@@ -346,6 +346,7 @@
+             to_stdout: matches.get_flag("to-stdout"),
+             preserve_permissions: matches.get_flag("preserve-permissions")
+                 && !matches.get_flag("no-same-permissions"),
++            no_same_permissions: matches.get_flag("no-same-permissions"),
+             keep_old_files: matches.get_flag("keep-old-files"),
+             touch: matches.get_flag("touch"),
+             absolute_names: allow_absolute,
