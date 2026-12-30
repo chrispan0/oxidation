@@ -16,9 +16,17 @@
 //! the image, [`validate_fat_boot_sector`] refuses geometries fatfs
 //! itself only warns about or never checks against the region
 //! (claimed volume larger than the partition, FAT too small for the
-//! cluster count, active FAT / root cluster out of range), reads are
-//! capped at the region length, and the `pure_esp_fat` fuzz target
-//! drives these exact entry points over mutated images.
+//! cluster count, active FAT / root cluster out of range), the
+//! FAT32 chain entries and directory entries are scanned for
+//! cluster numbers outside the volume (fatfs computes
+//! `cluster * 4` in `u32` when following a chain, so a directory
+//! entry whose first cluster is at least 0x4000_0000 overflows --
+//! a panic with overflow checks on, a wrapped seek into the wrong
+//! FAT entry with them off), reads are capped at the region
+//! length, any residual fatfs panic on a hostile image is caught
+//! and returned as `InvalidData` where the build unwinds, and the
+//! `pure_esp_fat` fuzz target drives these exact entry points
+//! over mutated images.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -142,6 +150,24 @@ impl<S> Seek for RegionFile<S> {
 /// `format_esp`, mkfs.vfat and Windows produce; anything else is
 /// `InvalidData` before fatfs parses a single directory entry.
 pub fn validate_fat_boot_sector(boot: &[u8], region_len: u64) -> io::Result<()> {
+    parse_fat_geometry(boot, region_len).map(|_| ())
+}
+
+/// The BPB geometry [`validate_fat_boot_sector`] proved, for the
+/// chain-entry scan in `prevalidate_region`.
+struct FatGeometry {
+    is_fat32: bool,
+    bytes_per_sector: u64,
+    reserved_sectors: u64,
+    sectors_per_fat: u64,
+    total_clusters: u64,
+    active_fat: u64,
+    sectors_per_cluster: u64,
+    first_data_sector: u64,
+    root_cluster: u64,
+}
+
+fn parse_fat_geometry(boot: &[u8], region_len: u64) -> io::Result<FatGeometry> {
     fn refuse(why: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -192,6 +218,7 @@ pub fn validate_fat_boot_sector(boot: &[u8], region_len: u64) -> io::Result<()> 
     // sectors_per_fat_16; mirror that exactly so the geometry we
     // check is the geometry fatfs will parse.
     let is_fat32 = sectors_per_fat_16 == 0;
+    let mut active_fat = 0u64;
     let (sectors_per_fat, total_sectors) = if is_fat32 {
         if root_entries != 0 || total_sectors_16 != 0 || total_sectors_32 == 0 {
             return Err(refuse(
@@ -218,8 +245,11 @@ pub fn validate_fat_boot_sector(boot: &[u8], region_len: u64) -> io::Result<()> 
         // With mirroring disabled the extended flags name the one
         // active FAT; fatfs trusts the index as a sector offset.
         let extended_flags = u16_at(40);
-        if extended_flags & 0x0080 != 0 && u64::from(extended_flags & 0x000F) >= fats {
-            return Err(refuse("active FAT index out of range"));
+        if extended_flags & 0x0080 != 0 {
+            active_fat = u64::from(extended_flags & 0x000F);
+            if active_fat >= fats {
+                return Err(refuse("active FAT index out of range"));
+            }
         }
         (sectors_per_fat_32, total_sectors_32)
     } else {
@@ -286,19 +316,196 @@ pub fn validate_fat_boot_sector(boot: &[u8], region_len: u64) -> io::Result<()> 
             return Err(refuse("root directory cluster out of range"));
         }
     }
-    Ok(())
+    Ok(FatGeometry {
+        is_fat32,
+        bytes_per_sector,
+        reserved_sectors,
+        sectors_per_fat,
+        total_clusters,
+        active_fat,
+        sectors_per_cluster,
+        first_data_sector,
+        root_cluster: if is_fat32 { u64::from(u32_at(44)) } else { 0 },
+    })
 }
 
-/// Read the boot sector, pre-validate it against the region, and
-/// rewind so fatfs starts at offset 0 exactly as before.
+/// Read the boot sector, pre-validate it against the region, scan
+/// the FAT32 chain entries fatfs will follow, and rewind so fatfs
+/// starts at offset 0 exactly as before.
+///
+/// The chain scan is the part the BPB check cannot do: a single
+/// flipped byte in a FAT entry can point a file's chain outside
+/// the volume, and fatfs 0.3 follows it without a bounds check.
+/// Every entry for a real cluster must therefore hold free (0),
+/// another real cluster (2..=total_clusters + 1), bad
+/// (0x0FFF_FFF7) or end-of-chain (0x0FFF_FFF8 and above);
+/// anything else refuses the image before fatfs sees it. Only
+/// the active FAT is scanned: it is the only copy fatfs reads,
+/// and mirror copies are overwritten from it on write, never
+/// followed. The directory scan that follows covers
+/// the overflow the FAT scan cannot: a directory entry's first
+/// cluster is a full `u32` fatfs does not mask, and indexing the
+/// FAT with it (`cluster * 4`) overflows for values of
+/// 0x4000_0000 and above. FAT12/16 first clusters and chain
+/// entries are at most 16 bits and cannot overflow their index,
+/// so they rely on the panic backstop in `guard_fatfs` alone.
 #[cfg(feature = "esp")]
 fn prevalidate_region<S: Read + Seek>(region: &mut RegionFile<S>) -> io::Result<()> {
     region.seek(SeekFrom::Start(0))?;
     let mut boot = [0u8; 512];
     region.read_exact(&mut boot)?;
-    validate_fat_boot_sector(&boot, region.region_len())?;
+    let geometry = parse_fat_geometry(&boot, region.region_len())?;
+    if geometry.is_fat32 {
+        let fat_range = geometry.active_fat..geometry.active_fat + 1;
+        // Entries 0 and 1 are the media/EOC markers, not chains.
+        let entries = geometry.total_clusters + 2;
+        let mut chunk = [0u8; 8192];
+        for fat in fat_range {
+            let fat_start = (geometry.reserved_sectors + fat * geometry.sectors_per_fat)
+                * geometry.bytes_per_sector;
+            region.seek(SeekFrom::Start(fat_start))?;
+            let mut index = 0u64;
+            while index < entries {
+                let want = ((entries - index) * 4).min(chunk.len() as u64) as usize;
+                region.read_exact(&mut chunk[..want])?;
+                for (slot, raw) in chunk[..want].as_chunks::<4>().0.iter().enumerate() {
+                    let entry_index = index + slot as u64;
+                    if entry_index < 2 {
+                        continue;
+                    }
+                    let value = u64::from(u32::from_le_bytes(*raw)) & 0x0FFF_FFFF;
+                    let valid = value == 0
+                        || (2..=geometry.total_clusters + 1).contains(&value)
+                        || value >= 0x0FFF_FFF7;
+                    if !valid {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ESP FAT chain entry {entry_index} in FAT {fat} points outside the volume (cluster {value:#x})"
+                            ),
+                        ));
+                    }
+                }
+                index += (want / 4) as u64;
+            }
+        }
+        validate_fat32_directories(region, &geometry)?;
+    }
     region.seek(SeekFrom::Start(0))?;
     Ok(())
+}
+
+/// Walk every FAT32 directory (root plus subdirectories) and
+/// refuse any entry whose first cluster lies outside the volume.
+///
+/// This mirrors only what fatfs itself will follow: end-of-dir
+/// (0x00) stops a directory, deleted (0xE5) and long-name
+/// (attribute 0x0F) entries are skipped, `.`/`..` are range
+/// checked but not recursed into. Directory chains must not
+/// repeat a cluster (a cycle or shared directory cluster is
+/// corruption fatfs would walk forever), which also bounds the
+/// walk by the cluster count. File chains are not walked: their
+/// values were range-checked by the FAT scan, and reading them
+/// is capped at the region length.
+#[cfg(feature = "esp")]
+fn validate_fat32_directories<S: Read + Seek>(
+    region: &mut RegionFile<S>,
+    geometry: &FatGeometry,
+) -> io::Result<()> {
+    fn refuse(why: String) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, why)
+    }
+    let cluster_bytes = geometry.bytes_per_sector * geometry.sectors_per_cluster;
+    let fat_start = (geometry.reserved_sectors + geometry.active_fat * geometry.sectors_per_fat)
+        * geometry.bytes_per_sector;
+    let data_start = geometry.first_data_sector * geometry.bytes_per_sector;
+    let max_cluster = geometry.total_clusters + 1;
+    let mut visited: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut stack = vec![geometry.root_cluster];
+    let mut cluster_buf = vec![0u8; cluster_bytes as usize];
+    while let Some(mut cluster) = stack.pop() {
+        loop {
+            if !(2..=max_cluster).contains(&cluster) {
+                return Err(refuse(format!(
+                    "ESP directory cluster {cluster:#x} outside the volume"
+                )));
+            }
+            if !visited.insert(cluster) {
+                return Err(refuse(format!(
+                    "ESP directory chain repeats cluster {cluster}"
+                )));
+            }
+            region.seek(SeekFrom::Start(data_start + (cluster - 2) * cluster_bytes))?;
+            region.read_exact(&mut cluster_buf)?;
+            let mut end_of_dir = false;
+            for entry in cluster_buf.as_chunks::<32>().0 {
+                match entry[0] {
+                    0x00 => {
+                        end_of_dir = true;
+                        break;
+                    }
+                    0xE5 => continue,
+                    _ => {}
+                }
+                let attr = entry[11];
+                if attr == 0x0F {
+                    continue;
+                }
+                let first_cluster = u64::from(u32::from_le_bytes([
+                    entry[26], entry[27], entry[20], entry[21],
+                ]));
+                if first_cluster != 0 && !(2..=max_cluster).contains(&first_cluster) {
+                    return Err(refuse(format!(
+                        "ESP directory entry first cluster {first_cluster:#x} \
+                         outside the volume"
+                    )));
+                }
+                let is_dot = entry[0] == b'.'
+                    && (entry[1] == b' ' || (entry[1] == b'.' && entry[2] == b' '));
+                if attr & 0x10 != 0 && !is_dot && first_cluster != 0 {
+                    stack.push(first_cluster);
+                }
+            }
+            if end_of_dir {
+                break;
+            }
+            // Follow the directory chain through the active FAT.
+            region.seek(SeekFrom::Start(fat_start + cluster * 4))?;
+            let mut raw = [0u8; 4];
+            region.read_exact(&mut raw)?;
+            let next = u64::from(u32::from_le_bytes(raw)) & 0x0FFF_FFFF;
+            if next >= 0x0FFF_FFF7 || next == 0 {
+                break;
+            }
+            cluster = next;
+        }
+    }
+    Ok(())
+}
+
+/// Run one fatfs operation on a possibly hostile image, converting
+/// a fatfs panic into `InvalidData`. The BPB and chain-entry scans
+/// refuse the geometries and chain values known to break fatfs,
+/// but a directory entry's first cluster is only reachable by
+/// walking directories the way fatfs itself does; a flipped byte
+/// there must still be an error, never a process abort in the
+/// updater. This is a backstop, not the primary defence: it
+/// cannot catch anything in a panic=abort build (the fuzz build
+/// is one, which is how the 2026-12-30 `pure_esp_fat` crash --
+/// one byte in the BOOT directory cluster giving BOOTX64.EFI a
+/// first cluster of 0x4000_0000 or more, overflowing
+/// `cluster * 4` when truncate freed its chain -- proved the
+/// directory scan above is load-bearing), and with overflow
+/// checks off the same input wraps instead of panicking.
+#[cfg(feature = "esp")]
+fn guard_fatfs<T>(op: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)) {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ESP FAT parser panicked on a corrupt or hostile image",
+        )),
+    }
 }
 
 /// Open the ESP partition region of a disk image. The Pure layout puts
@@ -326,6 +533,15 @@ pub fn format_esp<S: Read + Write + Seek>(region: RegionFile<S>) -> io::Result<(
 /// Paths use `/` separators, e.g. `EFI/BOOT/BOOTX64.EFI`.
 #[cfg(feature = "esp")]
 pub fn write_esp_file<S: Read + Write + Seek>(
+    region: RegionFile<S>,
+    path: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    guard_fatfs(|| write_esp_file_inner(region, path, bytes))
+}
+
+#[cfg(feature = "esp")]
+fn write_esp_file_inner<S: Read + Write + Seek>(
     mut region: RegionFile<S>,
     path: &str,
     bytes: &[u8],
@@ -367,6 +583,16 @@ pub fn write_esp_file<S: Read + Write + Seek>(
 /// error, never a silently truncated ESP file.
 #[cfg(feature = "esp")]
 pub fn write_esp_file_from<S: Read + Write + Seek>(
+    region: RegionFile<S>,
+    path: &str,
+    source: &mut dyn Read,
+    len: u64,
+) -> io::Result<()> {
+    guard_fatfs(|| write_esp_file_from_inner(region, path, source, len))
+}
+
+#[cfg(feature = "esp")]
+fn write_esp_file_from_inner<S: Read + Write + Seek>(
     mut region: RegionFile<S>,
     path: &str,
     source: &mut dyn Read,
@@ -434,6 +660,15 @@ pub fn read_esp_file<S: Read + Write + Seek>(
 /// length. Reading stops one byte past the cap.
 #[cfg(feature = "esp")]
 pub fn read_esp_file_capped<S: Read + Write + Seek>(
+    region: RegionFile<S>,
+    path: &str,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    guard_fatfs(|| read_esp_file_capped_inner(region, path, max_bytes))
+}
+
+#[cfg(feature = "esp")]
+fn read_esp_file_capped_inner<S: Read + Write + Seek>(
     mut region: RegionFile<S>,
     path: &str,
     max_bytes: u64,
@@ -811,6 +1046,92 @@ mod tests {
         std::fs::write(&image, &bytes).unwrap();
         let region = open_esp_region(&image, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let err = read_esp_file(region, "EFI/oxidation/slot.conf").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "esp")]
+    #[test]
+    fn hostile_fat_chain_and_dir_cluster_are_refused_not_panics() {
+        // Regression for the pure_esp_fat crash of 2026-12-30
+        // (input 5b40b5dcffffffff): one flipped byte in the BOOT
+        // directory cluster gave BOOTX64.EFI a first cluster
+        // at least 0x4000_0000 and fatfs overflowed `cluster * 4`
+        // freeing its chain on truncate. A flipped FAT entry
+        // pointing outside the volume is the same bug one level
+        // down. Both must be InvalidData, never a panic.
+        let dir = std::env::temp_dir().join(format!("oxpure-esp-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("esp.img");
+        const LEN: u64 = 64 * 1024 * 1024;
+        {
+            let file = File::create(&image).unwrap();
+            file.set_len(LEN).unwrap();
+        }
+        format_esp(open_esp_region(&image, 0, LEN).unwrap()).unwrap();
+        write_esp_file(
+            open_esp_region(&image, 0, LEN).unwrap(),
+            "EFI/oxidation/slot.conf",
+            b"active=a\npending=-\ntries=0\n",
+        )
+        .unwrap();
+        write_esp_file(
+            open_esp_region(&image, 0, LEN).unwrap(),
+            "EFI/BOOT/BOOTX64.EFI",
+            &[0x5Au8; 8192],
+        )
+        .unwrap();
+        let clean = std::fs::read(&image).unwrap();
+        // Sanity: the clean image reads back.
+        assert_eq!(
+            read_esp_file(
+                open_esp_region(&image, 0, LEN).unwrap(),
+                "EFI/BOOT/BOOTX64.EFI"
+            )
+            .unwrap()
+            .len(),
+            8192
+        );
+        // (a) FAT chain entry pointing outside the volume, in
+        // every FAT copy: refused by the pre-validation scan on
+        // both read and write.
+        let bps = u16::from_le_bytes([clean[11], clean[12]]) as usize;
+        let reserved = u16::from_le_bytes([clean[14], clean[15]]) as usize;
+        let fats = clean[16] as usize;
+        let spf = u32::from_le_bytes(clean[36..40].try_into().unwrap()) as usize;
+        assert!(spf > 0, "64 MiB template must be FAT32");
+        let mut bytes = clean.clone();
+        for fat in 0..fats {
+            let at = (reserved + fat * spf) * bps + 1000 * 4;
+            bytes[at..at + 4].copy_from_slice(&0x0FFF_FFF0u32.to_le_bytes());
+        }
+        std::fs::write(&image, &bytes).unwrap();
+        let err = read_esp_file(
+            open_esp_region(&image, 0, LEN).unwrap(),
+            "EFI/oxidation/slot.conf",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let err = write_esp_file(
+            open_esp_region(&image, 0, LEN).unwrap(),
+            "EFI/BOOT/BOOTX64.EFI",
+            &[0xA5u8; 4096],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // (b) The exact fuzz mutation: flip one byte in the BOOT
+        // directory cluster, then rewrite BOOTX64.EFI (truncate
+        // frees the hostile chain). Offset is specific to this
+        // template geometry and write order.
+        let mut bytes = clean;
+        bytes[1_039_541] ^= 0xFF;
+        std::fs::write(&image, &bytes).unwrap();
+        let err = write_esp_file(
+            open_esp_region(&image, 0, LEN).unwrap(),
+            "EFI/BOOT/BOOTX64.EFI",
+            &[0xA5u8; 4096],
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(&dir).ok();
     }
