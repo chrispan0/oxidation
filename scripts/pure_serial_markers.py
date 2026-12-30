@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Printk-tolerant serial marker matching for the Pure proof harnesses.
 
-Kernel printk records share the serial console with PID 1 (the guest
-boots loglevel=7) and can land in the middle of a userspace marker
+Kernel printk records share the serial console with PID 1 (default
+entries boot loglevel=5, the rescue entry loglevel=7, and
+direct-kernel proofs pass their own levels) and can land in the
+middle of a userspace marker
 line, splitting it across the record:
   OXIDATION_PURE_FAIL_CLO[   42.123456] oxidation-guard drop: ...
   SED ...; network services withheld

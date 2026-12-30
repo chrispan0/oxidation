@@ -146,8 +146,18 @@ fn boot_slot(fs: &mut FileSystem, slot: u8) -> Result<(), Status> {
     // console a bare-metal operator is looking at. Serial-only
     // here left installed-disk kernel output invisible on VGA
     // until PID 1 log mirroring started.
+    //
+    // loglevel=5, and no earlyprintk: kernel warnings, errors
+    // and panics still reach the console, but notice/info
+    // records (the donor kernel banner and its compiled-in
+    // signing-certificate inventory) stay in the ring buffer
+    // for root dmesg instead of branding every boot screen.
+    // earlyprintk would reprint the banner on serial regardless
+    // of loglevel, so it is not passed; the ISO rescue entry
+    // (loglevel=7) is the verbose-diagnosis path. Nothing is
+    // removed from the kernel log itself.
     let cmdline = format!(
-        "console=ttyS0,115200 console=tty0 earlyprintk=serial loglevel=7 \
+        "console=ttyS0,115200 console=tty0 loglevel=5 \
          initrd=\\EFI\\oxidation\\{dir}\\initrd.img oxidation.slot={}",
         slot as char
     );

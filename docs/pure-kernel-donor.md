@@ -40,6 +40,28 @@ make the build fail instead of quietly shipping something else.
   the AlmaLinux `kernel-6.12.0-264.28.1.el10_3` source RPM from
   the same BaseOS tree.
 
+Visible donor strings, and what is done about them: the donor
+kernel's compiled-in banner (`Linux version
+6.12.0-264.28.1.el10_3.x86_64 (mockbuild@…almalinux.org) …`),
+its signing-certificate inventory (`Loaded X.509 cert
+'AlmaLinux kernel signing key: …'` and siblings), and the
+`el10_3` release suffix are properties of the donor binary;
+they cannot be renamed without building our own kernel (the
+certificates are the trust anchors module-signature
+verification checks against, so they must stay). Default boot
+entries and the installed-disk bootloader therefore boot at
+`loglevel=5` with no `earlyprintk`: warnings, errors and
+panics still reach the console, while the notice/info banner
+and certificate lines stay in the kernel ring buffer, where
+root `dmesg` still shows them verbatim. The ISO rescue entry
+keeps `loglevel=7` for diagnosis. `uname`, `oxctl`, the web UI
+and PID 1's boot log report the exact kernel release
+(`…el10_3.x86_64`) on purpose: it is the diagnostic truth and
+the provenance this page discloses, and trimming it in some
+tools while `uname(2)` and `/proc` still report it would be
+cosmetic. An own kernel build before beta removes the suffix
+at the source.
+
 This is a bridge, not the end state: an own kernel
 build/config/CVE cadence with module signing and Secure Boot
 is still required before beta ([pure.md](pure.md)). What the

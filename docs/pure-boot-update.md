@@ -62,7 +62,7 @@ Boot flow: firmware loads `oxidation-boot` from the ESP. It reads
 `slot.conf`, decrements `tries` when booting a pending slot, persists
 the state, then chainloads that slot's kernel by full device path
 (ESP device path + file-path node) with load options
-`console=ttyS0,115200 console=tty0 earlyprintk=serial loglevel=7
+`console=ttyS0,115200 console=tty0 loglevel=5
 initrd=\EFI\oxidation\slot-<x>\initrd.img oxidation.slot=<x>`
 (`console=tty0` last, so `/dev/console` is the VGA console an
 operator is looking at; PID 1 mirrors its log lines to the

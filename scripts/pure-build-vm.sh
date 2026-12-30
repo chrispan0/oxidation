@@ -958,15 +958,21 @@ insmod iso9660
 insmod part_gpt
 insmod part_msdos
 search --no-floppy --file --set=root /boot/initrd.zst
+# Default entries boot at loglevel=5: kernel warnings/errors and
+# panics still reach the console, but notice/info records (the
+# donor kernel banner and its compiled-in signing-certificate
+# inventory) stay in the ring buffer for root dmesg instead of
+# branding the boot screen. The rescue entry keeps loglevel=7
+# for diagnosis. Nothing is removed from the kernel log itself.
 menuentry "Oxidation Pure (live / trial)" {
-  linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0
+  linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=5 panic=0
   initrd /boot/initrd.zst
 }
 menuentry "Oxidation Pure (install to disk)" {
-  linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0 ox.install=1
+  linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=5 panic=0 ox.install=1
   initrd /boot/initrd.zst
 }
-menuentry "Oxidation Pure live alpha (rescue: SELinux permissive)" {
+menuentry "Oxidation Pure live alpha (rescue: SELinux permissive, verbose kernel log)" {
   linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0 ox.selinux=permissive
   initrd /boot/initrd.zst
 }
