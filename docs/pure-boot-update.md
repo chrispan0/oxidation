@@ -390,13 +390,13 @@ reinstall with data carry-over:
 
 ## Release process: Pure ISO and qcow2
 
-- **Pure ISO**: in 2.4.0-alpha this is live/trial media only
-  (kernel+initramfs rootfs; choosing "Install to disk" in the
-  wizard explains real-disk install is not enabled in alpha
-  and leaves disks untouched). Installer media carrying
-  `oxidation-boot`, the `oxidation-pure-install` TUI with a
-  disk picker/erase warnings, and the slot payloads to
-  install is the beta gate, not the alpha ISO.
+- **Pure ISO**: live/trial and install media. It carries
+  `oxidation-boot`, the `oxidation-pure-install` hub TUI
+  (destination/network/admin spokes, typed disk-name erase
+  confirmation), the kernel, and a static `mke2fs` (C
+  exception, live media only, stripped from the installed
+  root); the installed rootfs is staged from the running
+  live root. QEMU/OVMF-proven; bare-metal mileage owed.
   Built by the same Rust tooling that builds disk images; no
   Anaconda, no lorax. ISO9660/El Torito wrapping is the one place a
   C tool (`xorriso`) remains in the release pipeline until a Rust
@@ -422,7 +422,7 @@ proofs are done, integration is the long pole.
 
 | Milestone | Target | Contents | Blockers |
 | --- | --- | --- | --- |
-| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk; signed-manifest or UKI initrd integrity; installer writes disk image files only and the live ISO is Live/trial only (real-disk install is the beta gate); containers in alpha scope and shipped in the rootfs, in-guest compose up proven 2026-12-25 | Signed/published artifacts; bare-metal/Ventoy retest; Chris's class schedule from Jan 11 |
+| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk; signed-manifest or UKI initrd integrity; hub installer installs to real disks from the live ISO (QEMU-proven); containers in alpha scope and shipped in the rootfs, in-guest compose up proven 2026-12-25 | Signed/published artifacts; bare-metal/Ventoy retest; Chris's class schedule from Jan 11 |
 | **Beta (Bronze)** | Mar 2027 | Secure Boot signed images (ceremony with Chris), Pure ISO + qcow2 published, 1.1 migration guide + export/import tooling, OCI live boot test, bare-metal/Ventoy tests, ext4-gap decision implemented or formally accepted | Signing ceremony scheduling; Oracle instance for live metadata test; physical hardware mileage; migration tooling |
 | **Final 2.0** | May 2027 | Beta soak with real A/B update cycles, rollback drills, docs/support window for 1.1, reproducible release pipeline | Beta feedback volume; graduation/May schedule; no new blockers may be introduced after beta |
 

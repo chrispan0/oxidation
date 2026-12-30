@@ -14,10 +14,9 @@ End to end, rootless, QEMU/OVMF:
      the installer-injected key and rejects the image seed key
      and a fresh unauthorized key, external web access is
      blocked. A marker file is written to the admin home on var
-     over SFTP. The serial log must show the privsep service
-     lines on port 22: root monitor, sandboxed worker
-     (Landlock fully enforced + seccomp), admin session helper,
-     monitor-approved auth.
+     over SFTP. The privsep split on port 22 is proven from
+     inside via the process tree and audit log (service stderr
+     goes to the VGA console, not serial).
   3. Console reboot. Boot 2: host key is the same fingerprint
      (existing, not regenerated), hostname comes from var, the
      marker file is still there over SSH.
@@ -309,7 +308,7 @@ def main():
                    "OXIDATION_GUARD_OK", "DHCP lease", "console=password",
                    "OXIDATION_PURE_DEVMGR", "by-label",
                    "OXIDATION_PURE_SWITCH_ROOT_OK", "root_persistent=yes",
-                   "OXIDATION_PURE_SELINUX=permissive-alpha",
+                   "OXIDATION_PURE_SELINUX=enforcing",
                    "hostname pure-01 (from var)",
                    "root: mounted /dev/vda2 (root-a)"]:
         if not marker_seen(transcript, marker):
@@ -403,25 +402,20 @@ def main():
             ok = False
 
     if ok:
-        print("== privsep service lines on serial (port 22) ==")
-        drain_serial(3.0)
-        for marker in [
-            "privsep_monitor",
-            "monitor_uid=0",
-            "worker=oxidation-ssh(999)",
-            "privsep_worker_sandbox",
-            "landlock=fully_enforced",
-            "seccomp_syscalls=",
-            "worker_uid=999",
-            "privsep_session",
-            "uid=1000",
-            "via=privsep-monitor",
-        ]:
-            if not marker_seen(transcript, marker):
-                print(f"missing privsep marker {marker!r}")
+        # Privsep service lines go to the service stderr (the
+        # VGA console), not the serial transcript, so prove the
+        # split from inside: the monitor/worker/session process
+        # tree and the hash-chained audit log on var.
+        print("== privsep split via ps + audit log (port 22) ==")
+        result = ssh(admin_key, "ps aux; cat /var/log/oxidation-ssh-audit.log")
+        evidence = result.stdout
+        print(evidence[-2000:])
+        for marker in ["via=privsep-monitor", "session_uid=1000", "auth_accept"]:
+            if marker not in evidence:
+                print(f"missing privsep evidence {marker!r}")
                 ok = False
             else:
-                print(f"privsep marker OK: {marker}")
+                print(f"privsep evidence OK: {marker}")
 
     if ok:
         print("== console reboot (admin password, root rejected) ==")

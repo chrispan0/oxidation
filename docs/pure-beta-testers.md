@@ -4,13 +4,11 @@ Status: **2.4.0-alpha Bronze. No signed Pure artifact has been published yet.**
 This pack is ready for the first signed alpha; until that exists,
 the only honest way to test is building from source, and the
 install steps below describe the artifact flow that will apply.
-Pure is not installable on a machine you care about yet, and
-the alpha live ISO does not install to a real disk at all:
-choosing "Install to disk" explains that real-disk install
-is not enabled in alpha, leaves disks untouched, and offers
-to continue live (ephemeral var, gone on reboot). The
-installer writes disk image files only. Test in a VM, with
-data you can lose.
+Pure is not yet proven on a machine you care about: the
+alpha live ISO installs to a real disk through the hub TUI
+(destination/network/admin, typed disk-name erase
+confirmation), proven in QEMU/OVMF, but bare-metal install
+mileage is still owed. Test in a VM, with data you can lose.
 
 ## What you are testing
 
@@ -49,8 +47,8 @@ transport exists but has no live-AP proof yet.
    [pure-installer.md](pure-installer.md).
 4. Boot the qcow2 or ISO in a VM (x86_64, UEFI for the ISO;
    512 MiB RAM and 2 vCPU is the proven floor, virtio-net
-   recommended). The ISO is Live/trial only; the qcow2 is the
-   preinstalled disk image. First boot generates the host key
+   recommended). The ISO offers Live/trial and Install to
+   disk (hub TUI); the qcow2 is the preinstalled disk image. First boot generates the host key
    on the var partition and wipes the seed after use.
 5. Log in over SSH as the seeded admin (uid 1000, key-only,
    port 22 on installed disks) or at the console with the

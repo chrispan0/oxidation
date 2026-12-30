@@ -383,16 +383,16 @@ def main():
         t_wiz = g.wait_marker("Oxidation Pure first-boot setup")
         # Shipped firstboot_wizard_timeout_secs=600 and Ctrl-D does
         # not abort the dual-console wizard, so do not wait out the
-        # idle deadline: abort through the menu. Install is not
-        # enabled in alpha; declining live setup aborts the wizard
-        # with nothing written, firstboot exits nonzero, and PID 1
-        # fail-closes. With no console shadow the getty then offers
-        # first-boot setup instead of a login prompt.
+        # idle deadline: choose live setup, then Ctrl-C aborts the
+        # wizard with nothing written, firstboot exits nonzero, and
+        # PID 1 fail-closes. (Choosing Install now enters the hub
+        # installer; that path is pure-installer-iso-proof.py.)
+        # With no console shadow the getty then offers first-boot
+        # setup instead of a login prompt.
         t_choice = g.wait_marker("Choose 1 or 2 [1]:", 60)
-        g.send("2")
-        t_continue = g.wait_marker(
-            "Continue with live / trial setup? [Y/n]:", 60)
-        g.send("n")
+        g.send("1")
+        t_continue = g.wait_marker("Step 2 of 4: names.", 60)
+        g.send_raw(b"\x03")
         t_fc = g.wait_marker("OXIDATION_PURE_FAIL_CLOSED", 60)
         t_login = g.wait_marker("Press Enter to run first-boot setup", 60)
         r = ssh(key, "seedadmin", "echo should-not-work")

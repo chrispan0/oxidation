@@ -105,8 +105,8 @@ commits; each item's gaps stay listed):
 
 - **First-boot seed identity:** OXSEED USB, NoCloud `cidata`, and
   a console wizard (600 s per-answer idle timeout, fail-closed
-  with no seed; Live/trial vs Install menu, with real-disk
-  install not enabled in alpha, and no generated password:
+  with no seed; Live/trial vs Install menu, Install running
+  the hub installer, and no generated password:
   paste an SSH key or set your own),
   wired into PID 1 firstboot with seed wipe after use
   (`crates/oxidation-pure/src/seed.rs`, `wizard.rs`;
@@ -230,14 +230,16 @@ QEMU proof (stage, reboot, mark-good, tampered payload/manifest
 rejected, bad-slot rollback; docs/pure-boot-update.md) but not
 yet wired into the shipped image,
 the SELinux zero-AVC enforcing soak is a beta gate, real-disk
-install from the live ISO is not enabled in alpha and is a
-beta gate, and bare-metal and Ventoy mileage are still owed. The keyless
+install from the live ISO ships in alpha (hub-and-spoke TUI,
+QEMU/OVMF-proven; docs/pure-installer.md), and bare-metal and
+Ventoy mileage are still owed. The keyless
 alpha ISO and qcow2 boot under QEMU/OVMF to a login prompt and,
 with an OXSEED seed disk, to SSH (2026-12-25, bitsoc-svr, KVM q35:
 ISO READY 10.1-23.2 s across runs under parallel load, qcow2
 9.3-9.6 s, no-seed ISO fails closed; scripts/pure-alpha-boot-proof.py);
 that is a VM proof, not bare-metal mileage. Pure is
-not installable on a machine you care about yet.
+not yet proven installable on a machine you care about:
+bare-metal install mileage is still owed.
 
 ## Architecture
 
@@ -368,7 +370,7 @@ inventoried per pin in [pure-unsafe-ledger.md](pure-unsafe-ledger.md)
 | Containers | youki 0.9.0 static-musl + oxidation-contain, alpha scope (Chris, 2026-12-24); OCI pull + cosign verify-before-unpack policy + rustls HTTPS, compose subset, all shipped in rootfs with size budgets | Rust | 0 | in-progress: seccomp enforced in QEMU proof; in-guest pull proven 2026-12-24, in-guest two-service compose up proven 2026-12-25 (PID 1 cgroup delegation + setuid newuidmap/newgidmap, range uid/gid map); sigstore verifier, LSM profile gaps | containers track |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
 | OS update / rollback | A/B slots in installed layout; oxidation-update policy + oxpkg staging (donor); staged boot/update proof | Rust | 0 | in-progress: signed stage/reboot/mark-good, tampered payload and tampered manifest rejected, bad-slot rollback proven end to end in the staged QEMU proof 2026-12-24; not yet wired into the shipped image | unassigned |
-| Installer | oxidation-pure-install (TUI + scriptable) | Rust | 0 | done (alpha, disk-image only): ESP+root-a+root-b+var disk image, admin key into var, no baked host key; refuses real block devices, live ISO is Live/trial only, real-disk install is the beta gate | installer track |
+| Installer | oxidation-pure-install (hub TUI + scriptable) | Rust | 0 | done (alpha, QEMU-proven): live ISO hub (destination/network/admin spokes, typed disk-name erase confirmation, boot/mounted/seed disks excluded) installs ESP+root-a+root-b+var to a real block device or image file, staged from the live root, admin key/password into var, no baked host key; static mke2fs C exception in live media only, stripped from the installed root; bare-metal install mileage owed | installer track |
 | Bootloader | Rust UEFI loader + UKI; decision (Chris, 2026-12-24): upstream Microsoft-signed shim is an accepted C exception | Rust + shim (C exception) | 0 | in-progress: shim/MOK hardware proof; serial-absent panic fixed 2026-12-24 (console logging best-effort, UEFI build verified), absent-serial headless QEMU proof 3/3 2026-12-25 | unassigned |
 | Web UI | oxidation-web, loopback + first-boot token + HMAC session cookie + uid drop after bind (`nobody` in Pure) | Rust | 0 | done (alpha); TLS via proxy/SSH tunnel, no native TLS claim | web track |
 | Agent / metrics | oxidation-agent | Rust | 0 | done (health/metrics); bootc probes to remove | agent track |
@@ -534,7 +536,7 @@ first, x86_64 UEFI first, no WiFi in alpha.
 | Milestone | Target | What moves it |
 | --- | --- | --- |
 | M1 VM boot proof, 2.0.0-beta tag | done 2026-12-24 | - |
-| Alpha ISO/qcow2: persistent var + installer + seed first-boot + firewall default-deny + console password + switch_root + device manager + privsep SSH/web + brush/coreutils + containers in rootfs (in-guest pull and two-service compose up proven 2026-12-25) done (alpha proof); remaining signed/published artifacts, A/B update wiring into shipped image, bare-metal/Ventoy retest (real-disk install from the live ISO is the beta gate, not an alpha item) | 2-4 weeks: mid to late Jan 2027 | Secure Boot signing, user/auth model |
+| Alpha ISO/qcow2: persistent var + installer + seed first-boot + firewall default-deny + console password + switch_root + device manager + privsep SSH/web + brush/coreutils + containers in rootfs (in-guest pull and two-service compose up proven 2026-12-25) done (alpha proof); remaining signed/published artifacts, A/B update wiring into shipped image, bare-metal/Ventoy retest (real-disk install from the live ISO shipped in alpha, QEMU-proven) | 2-4 weeks: mid to late Jan 2027 | Secure Boot signing, user/auth model |
 | Beta for ~10 diverse users: bare-metal + cloud boots, WiFi or documented wired-only, containers or documented none, SELinux enforcing, backup/restore, update + rollback proof, docs | 6-10 weeks after alpha: Mar-Apr 2027 | hardware diversity, WiFi, container runtime choice, support load from first users |
 | Pure fully replaces appliance (archive complete, README/site Pure-only, 1.1 EOL notice) | at beta, Apr 2027 | alpha evidence quality |
 | Stable 2.0 (not beta) | 4-7 months from now: Apr-Jul 2027 | beta bug rate, kernel supply chain, Chris's May/Jun 2027 capacity |

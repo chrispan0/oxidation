@@ -21,18 +21,17 @@ Two different boot paths, do not confuse them in test notes:
 
 | Artifact | Bootloader | State |
 |---|---|---|
-| Keyless ISO (`scripts/pure-build-iso.sh`) | GRUB standalone interim (`BOOTX64.EFI`, unsigned), kernel+initramfs at `/boot` | Boots in QEMU/OVMF to login; with an OXSEED seed disk to SSH; no seed fails closed ([pure.md](pure.md)). Live/ephemeral var, not an install. |
-| Installed disk (`oxidation-pure-install`) | Rust `oxidation-boot` reading `EFI/oxidation/slot.conf`, chainloading the slot kernel | Proven in QEMU (install proof, A/B rollback proof). Installer writes disk **image files only**; it refuses block devices. |
+| Keyless ISO (`scripts/pure-build-iso.sh`) | GRUB standalone interim (`BOOTX64.EFI`, unsigned), kernel+initramfs at `/boot` | Boots in QEMU/OVMF to login; with an OXSEED seed disk to SSH; no seed fails closed ([pure.md](pure.md)). Live entry ephemeral; Install entry / wizard Install runs the hub installer (docs/pure-installer.md). |
+| Installed disk (`oxidation-pure-install`) | Rust `oxidation-boot` reading `EFI/oxidation/slot.conf`, chainloading the slot kernel | Proven in QEMU (image install proof, live-ISO hub install proof, A/B rollback proof). Block devices need `--erase-block-device` / typed disk-name confirmation; boot, mounted, seed disks excluded. |
 | Installed disk, Secure Boot layout | Microsoft-signed shim as `BOOTX64.EFI`, `mmx64.efi` beside it, signed `oxidation-boot` as `grubx64.efi`, public cert at `EFI/oxidation/oxidation-sb.der` | Installer support landed 2026-12-25 (`--shim/--mokmanager/--sb-cert`, all-or-none). MokManager enrollment rehearsed in QEMU with a throwaway key (below). No signed Pure artifact exists yet, so this path cannot be run end to end until release signing produces one. |
 
 Known gaps that bound what a hardware run can prove:
 
-- **Real-disk install from the live ISO is not enabled in
-  alpha and is the beta gate.** The installer refuses
-  non-regular-file targets, so "install to the internal disk from
-  the live ISO" is not a step that exists. The current route is:
-  build a disk image on another machine, write it to a spare disk
-  from a rescue OS (Phase B). That wipes the target disk.
+- **Real-disk install from the live ISO ships, QEMU-proven;
+  bare-metal mileage owed.** Hub excludes boot/install media,
+  mounted/swap and seed disks, requires typing the disk name
+  to erase. Image-file route (build elsewhere, write from a
+  rescue OS, Phase B) still works. Both wipe the target.
 - **Initrd and `slot.conf` are unsigned.** Shim verifies
   `grubx64.efi`; `oxidation-boot` then load-images the slot
   kernel (firmware/shim verification applies to that PE), but the

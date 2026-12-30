@@ -4,7 +4,10 @@ Status: alpha track, staged. This is the contract implemented by
 `oxidation-pure-install`, `oxidation-pure-firstboot`,
 `oxidation-init --pure`, and the Pure rootfs bundle
 (`scripts/pure-build-vm.sh`), proven end to end by
-`scripts/pure-install-proof.py`.
+`scripts/pure-install-proof.py` (image file) and
+`scripts/pure-installer-iso-proof.py` (live ISO hub install
+to a blank disk, installed boot/login/persistence, live mode
+intact).
 
 ## Disk layout
 
@@ -39,21 +42,43 @@ machine identity or operator state:
 
 ## Installer
 
-`oxidation-pure-install` is scriptable and has an interactive TUI
-with a typed `INSTALL` confirmation. Alpha target is a disk image
-file; it refuses non-regular-file targets (real block-device
-install needs the destructive-action/privilege story, still an
-alpha gate).
+`oxidation-pure-install` is scriptable (`--out` image file or
+block device; block devices require `--erase-block-device`)
+and the live ISO carries it plus the hub payload
+(`/usr/lib/oxidation/installer/{vmlinuz,oxidation-boot.efi}`,
+static `/bin/mke2fs`).
 
-**Live ISO gap (stated in the wizard itself):** booting the Pure
-ISO is live/trial only, there is no Anaconda-style install option
-yet. The first-boot wizard offers Live / trial vs Install to
-disk; choosing Install explains that real-disk install is not
-enabled in alpha, that disks are untouched, and offers to
-continue live. Identity set up live lives on ephemeral var and
-is gone on reboot. Shipping the installer in the live rootfs
-with a disk picker, erase warnings, and payload is the beta
-gate that closes this.
+**Live ISO hub install:** GRUB offers "Oxidation Pure (live /
+trial)" and "Oxidation Pure (install to disk)" (`ox.install=1`,
+straight to the hub); the first-boot wizard also asks Live vs
+Install. The hub-and-spoke TUI (VGA + serial, no graphical
+stack) walks welcome/language (English only in alpha),
+destination, network & hostname (DHCP or static IPv4; Wi-Fi
+is configured after install), admin user + user-set password
+(12-256 characters, typed twice, Argon2id, no generated
+password, optional SSH key), then a summary that requires
+typing the exact disk name (for example `vda`) before
+anything is written. Progress and done/reboot screens follow;
+nothing is written until that confirmation, and a wrong name
+returns to the hub with disks untouched.
+
+Destination safety: disks are enumerated from `/sys/block`
+(size/model/serial/removable shown); boot/install media
+(ISO/Ventoy/ESP/seed volume labels), mounted and swap disks,
+read-only and too-small disks are excluded with reasons
+shown. The installed rootfs is staged from the running live
+root (contents of `/proc`, `/sys`, `/dev`, `/run`, `/var`,
+`/tmp`, `/root`, `/home` excluded, skeleton recreated),
+with the installer payload, installer binary, static
+`mke2fs`, and any seed identity stripped, and baked-secret
+refusal re-checked on the staged tree. The slot initrd is
+generated from that staged root (uncompressed newc cpio), so
+the ISO carries no second rootfs copy; the tradeoff is a
+larger ESP initrd. Layout: 512 MiB ESP, root-a/root-b each
+`clamp(disk/16, 1 GiB, 4 GiB)`, var takes the rest. Writes
+are fsynced; partition-table reread is best-effort (sysfs
+poll, reported honestly; the new table is certain after
+reboot).
 
 Before touching the output image it validates the hostname and the
 admin public key (plain `ssh-ed25519` only; private key material is
@@ -219,8 +244,9 @@ credential yet:
    local consoles (VGA and serial, prompts mirrored, answers
    accepted from either; never the network, networking is
    still withheld). It opens with Live / trial
-   vs Install to disk; Install explains real-disk install is
-   not enabled in alpha and offers to continue live. Then:
+   vs Install to disk; Install runs the hub above (when the
+   boot carries no installer payload it says so and offers
+   to continue live). Live setup then asks:
    admin username, hostname, then paste an SSH public key, or
    set your own console password (echo off, at least 12
    characters, typed twice). There is no generated or default
@@ -294,8 +320,10 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
   auth is a named gap, not a silent break.
 - ext4 formatting/population is `mke2fs -d` (C, e2fsprogs) under
   the documented exception in docs/pure-boot-update.md:
-  installer/build-host only, never in the installed rootfs,
-  fixed argv, gated by tests/pure-c-exceptions.sh. The guard's
+  build hosts and the live initramfs only (static, pinned
+  e2fsprogs, packaging/installer/build-mke2fs.sh), stripped
+  from the installed root, fixed argv, gated by
+  tests/pure-c-exceptions.sh. The guard's
   kernel handoff is direct nfnetlink (no `nft` binary).
 - Rootfs binaries are static musl, checked at build time
   (scripts/pure-build-vm.sh fails on any dynamic binary; no glibc
@@ -330,6 +358,10 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
   the Rust WPA2 supplicant is the WiFi path (no iwd), Intel
   firmware is an optional bundle, and youki containers are
   alpha scope.
-- Real-disk/block-device install from the live ISO is not
-  enabled in alpha and is the beta gate; aarch64 and live-AP
+- Bare-metal install mileage (real NVMe/SATA/USB targets,
+  Ventoy media, Secure Boot/MokManager on hardware) is still
+  owed; the hub is QEMU/OVMF-proven only. The hub runs in the
+  firstboot SELinux domain in alpha (a dedicated installer
+  domain transition is unwired), language is English only,
+  Wi-Fi is not configured in the hub, and aarch64 and live-AP
   WiFi proof are not done.

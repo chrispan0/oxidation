@@ -8,7 +8,7 @@
 > [README](../README.md), and they win where this page
 > disagrees (systemd PID 1, Cockpit, bootc, and the installer
 > statements below describe the appliance, not Pure; the Pure
-> live ISO does not install to a real disk in alpha).
+> live ISO hub installer installs to a real disk, QEMU-proven).
 
 Direction decided by Chris on 2026-12-21; the decisions themselves are
 recorded in [decisions.md](decisions.md). This file is goals and gates, not

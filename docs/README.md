@@ -2,10 +2,9 @@
 
 Oxidation Pure (2.4.0-alpha, codename Bronze) is Oxidation: a
 fully Rust userspace on a well-kept Linux kernel. There is no
-Pure download yet; milestone 1 booted in QEMU, the alpha
-installer writes disk image files only, and the live ISO is
-Live/trial only (real-disk install is not enabled in alpha
-and is the beta gate). The 1.1 Azure appliance
+Pure download yet; milestone 1 booted in QEMU, and the
+alpha live ISO hub installer writes the A/B layout to a
+real disk (QEMU-proven; bare-metal mileage owed). The 1.1 Azure appliance
 (AlmaLinux/bootc/systemd with a Rust layer) is the last appliance
 release, frozen donor code, still downloadable as the legacy
 beta. Not for production, either of them. Where a page disagrees

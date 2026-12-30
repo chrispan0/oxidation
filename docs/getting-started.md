@@ -2,8 +2,8 @@
 
 > **This page is the legacy route.** Oxidation is now Pure
 > 2.4.0-alpha Bronze (fully Rust userspace, no public Pure
-> download yet, live ISO Live/trial only with real-disk
-> install not enabled in alpha); see [pure.md](pure.md) and
+> download yet, live ISO with hub install to disk,
+> QEMU-proven); see [pure.md](pure.md) and
 > [pure-beta-testers.md](pure-beta-testers.md). The build and
 > install steps below are for the frozen 1.1 Azure appliance.
 

@@ -22,11 +22,11 @@ no public Pure release yet.** Signed, keyless alpha artifacts
 (ISO, qcow2, rootfs tarball, cosign signatures, SBOM, provenance)
 build in CI behind a maintainer approval gate; they are not
 published as a GitHub release. What alpha proves in QEMU:
-persistent A/B root, disk-image installer, first-boot keys,
+persistent A/B root, live-ISO hub installer, first-boot keys,
 Argon2id console password, default-deny firewall, containers
 with compose, and SELinux enforcing-try with a documented
-permissive fallback. The live ISO does not install to a real
-disk in alpha (see gaps). Bare-metal retest is pending.
+permissive fallback. The live ISO installs to a real disk
+(QEMU-proven; see gaps). Bare-metal retest is pending.
 Direction, inventory, honest gaps, and timeline:
 [docs/pure.md](docs/pure.md).
 
@@ -90,9 +90,10 @@ anything is an alpha measurement, not a README claim.
   so the claim stays wired-only and wired/virtio/e1000e are what
   is proven on hardware.
 - **Boot / install / update:** Rust UEFI bootloader
-  (`oxidation-boot`), Rust TUI installer that writes disk
-  image files only in alpha (it refuses real block devices;
-  the live ISO is Live/trial only), A/B slots with
+  (`oxidation-boot`), Rust hub-and-spoke TUI installer on the
+  live ISO (destination/network/admin spokes, typed disk-name
+  erase confirmation; installs to a real disk or an image
+  file), A/B slots with
   ed25519-signed update manifests and try-count rollback
   ([docs/pure-boot-update.md](docs/pure-boot-update.md)).
   Secure Boot signing and initramfs integrity (UKI vs manifest
@@ -131,13 +132,11 @@ anything is an alpha measurement, not a README claim.
 - The A/B update path is proven in staged QEMU proofs
   (stage/reboot/mark-good, tamper rejection, bad-slot rollback);
   shipped-image A/B proof on real hardware is still owed.
-- The live ISO is Live/trial only in alpha: choosing
-  "Install to disk" in the first-boot wizard explains that
-  real-disk install is not enabled, leaves disks untouched,
-  and offers to continue live (identity on ephemeral var is
-  gone on reboot). Shipping the installer in the live rootfs
-  with a disk picker, erase warnings, and payload is the
-  beta gate ([docs/pure-installer.md](docs/pure-installer.md)).
+- The live ISO offers Live/trial and Install to disk (GRUB
+  entries and the first-boot wizard). Install runs the hub
+  TUI and writes the A/B layout to the chosen disk, proven
+  end to end in QEMU/OVMF; bare-metal install mileage is
+  still owed ([docs/pure-installer.md](docs/pure-installer.md)).
 - The milestone-1 passwordless console and unauthenticated web
   bind are fixed: admin Argon2id console password with root
   locked, and a loopback-only token-authenticated web surface
