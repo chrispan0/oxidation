@@ -19,21 +19,31 @@
 //! (destination unreachable and friends) arrive on the socket
 //! error queue, which this alpha does not read: an unreachable
 //! host shows as packet loss, not a per-packet error line.
+//!
+//! Reply wait: `poll(2)` against a deadline, then a
+//! non-blocking `recvmsg` — never `SO_RCVTIMEO`. Measured
+//! 2026-12-29 in-guest under SELinux enforcing: when the
+//! policy denied `setopt` on the icmp socket, the ignored
+//! `SO_RCVTIMEO` failure left a blocking `recvmsg` waiting
+//! forever after the first reply. The policy grant was fixed
+//! separately; the poll wait removes the fragility class, so
+//! no setsockopt failure can hang ping. The TTL/hop-limit
+//! setsockopt stays best-effort: failure only loses `ttl=`.
 
 use std::collections::HashMap;
 use std::io::IoSliceMut;
 use std::net::{IpAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::socket::{
     recvmsg, sendto, setsockopt, socket, sockopt, AddressFamily, ControlMessageOwned, MsgFlags,
     SockFlag, SockProtocol, SockType, SockaddrIn, SockaddrIn6, SockaddrStorage,
 };
-use nix::sys::time::TimeVal;
 use oxidation_net::dns::{RData, RecordType, Resolver};
 
 use crate::resolv::{entropy, load_hosts_lookup, load_resolv_conf};
@@ -257,6 +267,52 @@ impl Stats {
     }
 }
 
+/// Wait up to `wait` for `fd` to become readable.
+/// `Ok(false)` is the deadline expiring (or Ctrl-C); POLLERR /
+/// POLLHUP count as readable so the following `recvmsg`
+/// reports the real error instead of the wait masking it as a
+/// timeout. The remaining time is recomputed after every
+/// wakeup, so EINTR and spurious wakeups can never extend
+/// the deadline — and no setsockopt is involved, so a denied
+/// `SO_RCVTIMEO` cannot hang the wait (see module docs).
+fn wait_readable(
+    fd: BorrowedFd<'_>,
+    wait: Duration,
+    interrupted: &AtomicBool,
+) -> Result<bool, Errno> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if interrupted.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        // PollTimeout is whole milliseconds; round up so a
+        // sub-millisecond remainder still waits, cap at the
+        // largest timeout poll(2) accepts.
+        let millis = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        let timeout = PollTimeout::try_from(millis).unwrap_or(PollTimeout::ZERO);
+        let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
+        match poll(&mut fds, timeout) {
+            Ok(0) => continue,
+            Ok(_) => {
+                let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+                if revents.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP) {
+                    return Ok(true);
+                }
+                if revents.contains(PollFlags::POLLNVAL) {
+                    return Err(Errno::EBADF);
+                }
+                continue;
+            }
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     let opts = match parse_args(args) {
         Ok(opts) => opts,
@@ -383,17 +439,29 @@ pub fn run(args: &[String]) -> i32 {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        let timeval = TimeVal::new(wait.as_secs() as i64, i64::from(wait.subsec_micros()));
-        let _ = setsockopt(&fd, sockopt::ReceiveTimeout, &timeval);
+        match wait_readable(fd.as_fd(), wait, &interrupted) {
+            Ok(true) => {}
+            Ok(false) => {
+                outstanding.retain(|_, sent_at| sent_at.elapsed() < timeout);
+                continue;
+            }
+            Err(error) => {
+                eprintln!("ping: poll: {error}");
+                break;
+            }
+        }
 
         let mut buffer = vec![0u8; 8 + opts.size.max(64) + 1024];
         let mut iov = [IoSliceMut::new(&mut buffer)];
         let mut cmsg = nix::cmsg_space!(i32);
+        // MSG_DONTWAIT: poll said readable, but the receive
+        // must never block even if that readiness was spurious
+        // or an error-queue wakeup with nothing to read.
         match recvmsg::<SockaddrStorage>(
             fd.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg),
-            MsgFlags::empty(),
+            MsgFlags::MSG_DONTWAIT,
         ) {
             Ok(message) => {
                 let bytes = message.bytes;
@@ -466,6 +534,37 @@ mod tests {
         // A request is not a reply; truncated packets are ignored.
         assert_eq!(parse_reply(true, &echo_packet(true, 1, 56)), None);
         assert_eq!(parse_reply(true, &[0, 0, 0]), None);
+    }
+
+    #[test]
+    fn wait_readable_times_out_and_wakes() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        let (mut writer, reader) = UnixStream::pair().expect("socketpair");
+        let interrupted = AtomicBool::new(false);
+        // Nothing to read: the deadline expires, no hang.
+        let started = Instant::now();
+        assert_eq!(
+            wait_readable(reader.as_fd(), Duration::from_millis(30), &interrupted),
+            Ok(false)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Data ready: readable at once.
+        writer.write_all(b"x").expect("write");
+        assert_eq!(
+            wait_readable(reader.as_fd(), Duration::from_secs(5), &interrupted),
+            Ok(true)
+        );
+        // Ctrl-C flag set: returns at once instead of waiting
+        // out the deadline.
+        let interrupted = AtomicBool::new(true);
+        let started = Instant::now();
+        assert_eq!(
+            wait_readable(reader.as_fd(), Duration::from_secs(5), &interrupted),
+            Ok(false)
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

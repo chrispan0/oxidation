@@ -17,13 +17,14 @@ path = "src/main.rs"
 # ping name resolution reuse it instead of a second resolver.
 oxidation-net = { path = "../oxidation-net" }
 # Same exact pin as oxidation-net (plus "uio", which gates nix
-# recvmsg/ancillary data, and "fs", which gates the fcntl
+# recvmsg/ancillary data, "fs", which gates the fcntl
 # O_NONBLOCK flag dmesg needs to drain /dev/kmsg without
-# hanging; neither adds a dependency): safe wrappers for the
+# hanging, and "poll", which gates the poll(2) reply wait in
+# ping; none adds a dependency): safe wrappers for the
 # ICMP datagram (ping) socket std cannot open. Contains unsafe
 # internally (every syscall layer does) — Oxidation code itself is
 # zero-unsafe. Pinned exactly, bump deliberately like russh.
-nix = { version = "=0.31.4", default-features = false, features = ["net", "socket", "uio", "fs"] }
+nix = { version = "=0.31.4", default-features = false, features = ["net", "socket", "uio", "fs", "poll"] }
 # Same version oxidation-init uses: ping prints its summary on
 # Ctrl-C like iputils instead of dying silently.
 signal-hook = "0.4.6"
