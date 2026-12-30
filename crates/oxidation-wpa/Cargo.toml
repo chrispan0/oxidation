@@ -31,7 +31,7 @@ transport = ["dep:nix", "dep:smoltcp"]
 # unsafe internally (every syscall layer does) — Oxidation code
 # itself is zero-unsafe. Optional so the library and its tests
 # build with no dependencies at all.
-nix = { version = "=0.31.4", default-features = false, features = ["net", "socket"], optional = true }
+nix = { version = "=0.32.0", default-features = false, features = ["net", "socket"], optional = true }
 # AF_PACKET fallback frame socket, binary only. Measured
 # 2026-12-25: nix 0.31.4/0.32.0 (LinkAddr field private,
 # SockaddrLike sealed), rustix 1.1.7 (no sockaddr_ll) and
