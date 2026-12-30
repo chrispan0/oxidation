@@ -9,7 +9,7 @@ description = "Pure Rust nftables guard: default-deny ruleset generation, check 
 # Safe syscall wrappers for the NETLINK_NETFILTER socket. Same exact
 # pin as oxidation-net; contains unsafe internally (every syscall
 # layer does) — Oxidation code itself is zero-unsafe.
-nix = { version = "=0.31.4", default-features = false, features = ["net", "socket"] }
+nix = { version = "=0.32.0", default-features = false, features = ["net", "socket"] }
 
 [lints]
 workspace = true

@@ -1009,7 +1009,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
- "memoffset",
 ]
 
 [[package]]
@@ -1022,6 +1021,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -1093,7 +1093,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 name = "oxctl"
 version = "0.1.0"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "oxidation-contain",
 ]
 
@@ -1128,7 +1128,7 @@ version = "2.4.0-alpha"
 name = "oxidation-guard"
 version = "2.4.0-alpha"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
 ]
 
 [[package]]
@@ -1154,14 +1154,14 @@ version = "2.4.0-alpha"
 name = "oxidation-net"
 version = "2.4.0-alpha"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
 ]
 
 [[package]]
 name = "oxidation-net-tools"
 version = "2.4.0-alpha"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "oxidation-net",
  "signal-hook",
 ]
@@ -1184,7 +1184,7 @@ version = "0.2.0"
 dependencies = [
  "landlock",
  "libc",
- "nix 0.31.4",
+ "nix 0.32.0",
  "portable-pty",
  "russh",
  "rustix",
@@ -1212,14 +1212,14 @@ name = "oxidation-web"
 version = "0.1.0"
 dependencies = [
  "listenfd",
- "nix 0.31.4",
+ "nix 0.32.0",
 ]
 
 [[package]]
 name = "oxidation-wpa"
 version = "2.4.0-alpha"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "smoltcp",
 ]
 

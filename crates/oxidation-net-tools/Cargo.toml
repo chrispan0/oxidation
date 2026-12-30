@@ -24,7 +24,7 @@ oxidation-net = { path = "../oxidation-net" }
 # ICMP datagram (ping) socket std cannot open. Contains unsafe
 # internally (every syscall layer does) — Oxidation code itself is
 # zero-unsafe. Pinned exactly, bump deliberately like russh.
-nix = { version = "=0.31.4", default-features = false, features = ["net", "socket", "uio", "fs", "poll"] }
+nix = { version = "=0.32.0", default-features = false, features = ["net", "socket", "uio", "fs", "poll"] }
 # Same version oxidation-init uses: ping prints its summary on
 # Ctrl-C like iputils instead of dying silently.
 signal-hook = "0.4.6"
