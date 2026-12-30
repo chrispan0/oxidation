@@ -271,7 +271,7 @@ Six layers, all recorded, none overstated:
    tools dir without them records skips). `tests/pure-tools-conformance-check.sh` covers the
    accounting (deleted/duplicated case, skip without reason).
 
-## clear, ping, nslookup: oxidation-net-tools (in-tree)
+## clear, ping, nslookup, host, ss, free: oxidation-net-tools (in-tree)
 
 The five families above are upstream Rust tools. `clear`,
 `ping` and `nslookup` are not: clear is ncurses, ping is
@@ -317,6 +317,32 @@ it; budget 1,000,000 B installed/stripped
   as an IP literal (`ip#port` accepted). Named divergences:
   no interactive mode, and failures exit 1 where BIND often
   exits 0, so scripts see a failed lookup.
+- **host, ss, free** joined the same multicall 2026-12-29
+  after a first-hour audit of the shipped command surface
+  (coreutils/brush/find/grep/sed/awk/tar plus the three above):
+  `host` is BIND, `ss` is iproute2 and `free` is procps, none
+  of which Pure carries, so "what is listening", "how much RAM
+  is free" and one-line DNS had no in-guest answer. Same
+  fail-closed symlink wiring in both builders, same
+  1,000,000 B budget. `host` reuses the stub resolver (default
+  A+AAAA+MX, IP literal is PTR, `-t TYPE`, server IP literal
+  with optional `ip#port`; `-a`/`-v` refused by name).
+  `ss` reads `/proc/net/{tcp,tcp6,udp,udp6,unix}` (no netlink,
+  no privilege): `-t/-u/-x/-l/-a/-n/-p/-4/-6/-s`, always
+  numeric (no service-name database in the guest), `-p`
+  process names only where `/proc` visibility allows, filter
+  expressions refused by name, and the LISTEN Send-Q backlog
+  iproute2 shows is not in the proc tables so it prints 0.
+  `free` reads `/proc/meminfo` with current procps arithmetic
+  (used = total - available; buff/cache = buffers + cached +
+  SReclaimable): default KiB, `-h/-b/-k/-m/-g/-t`; `-w`
+  refused by name. Still missing after this batch, named:
+  an editor (`vi`/`nano`; helix is the candidate in
+  pure-libc.md, size decides), a pager (`less`/`more`),
+  `watch`, `dmesg`, `lsblk`/`lscpu`, `traceroute`, `dig`,
+  `last`. `uptime`/`who`/`users` are coreutils applets and
+  `ps`/`ip` are oxidation-init argv0 modes, so those are
+  present already.
 
 ## Known alpha gaps (named, not hidden)
 

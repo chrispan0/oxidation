@@ -3,7 +3,7 @@ name = "oxidation-net-tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Oxidation Pure operator tools: clear, ping, nslookup (zero unsafe)"
+description = "Oxidation Pure operator tools: clear, ping, nslookup, host, ss, free (zero unsafe)"
 
 [lints]
 workspace = true
