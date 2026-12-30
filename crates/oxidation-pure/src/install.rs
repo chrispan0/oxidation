@@ -304,7 +304,18 @@ fn device_labels(path: &Path) -> Vec<String> {
 
 /// Labels that mark boot or seed media. Compared
 /// case-insensitively; FAT labels are uppercase by convention.
-const BOOT_MEDIA_LABELS: [&str; 5] = ["VENTOY", "OXIDATION_PURE", "OXPURE_EFI", "OXSEED", "CIDATA"];
+const BOOT_MEDIA_LABELS: [&str; 6] = [
+    "VENTOY",
+    // Ventoy's EFI partition: FAT16, label in the boot sector.
+    // Its data partition is exFAT (label lives in directory
+    // entries, not the boot sector), so "VENTOY" alone never
+    // matches a real Ventoy stick.
+    "VTOYEFI",
+    "OXIDATION_PURE",
+    "OXPURE_EFI",
+    "OXSEED",
+    "CIDATA",
+];
 
 fn boot_media_reason(sys_block: &Path, dev_dir: &Path, name: &str) -> Option<String> {
     let mut candidates = vec![dev_dir.join(name)];
@@ -381,6 +392,8 @@ pub fn enumerate_disks_from(
             Some("read-only device".to_string())
         } else if mounted.contains(&name) {
             Some("mounted or swap (boot/running system disk)".to_string())
+        } else if disk_has_holders(sys_block, &name) {
+            Some("in use by device-mapper/RAID (LUKS/LVM/RAID system disk)".to_string())
         } else if size_bytes / (1024 * 1024) < MIN_DISK_MIB {
             Some(format!(
                 "too small: {} MiB, need at least {MIN_DISK_MIB} MiB",
@@ -400,6 +413,33 @@ pub fn enumerate_disks_from(
         });
     }
     disks
+}
+
+/// Is this disk (or any partition of it) held by device-mapper
+/// or RAID? `/proc/mounts` names the mapper device
+/// (`/dev/mapper/vg-root`), never the underlying disk, so a
+/// LUKS/LVM/RAID system disk looks unmounted to
+/// [`mounted_disks`] alone. A non-empty `holders/` directory in
+/// sysfs is the kernel's own record that something is stacked
+/// on the device; such a disk is in use by definition.
+fn disk_has_holders(sys_block: &Path, name: &str) -> bool {
+    let has_entries = |dir: &Path| {
+        std::fs::read_dir(dir.join("holders"))
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false)
+    };
+    if has_entries(&sys_block.join(name)) {
+        return true;
+    }
+    if let Ok(entries) = std::fs::read_dir(sys_block.join(name)) {
+        for entry in entries.flatten() {
+            let part = entry.file_name().to_string_lossy().into_owned();
+            if part != name && whole_disk_name(&part) == name && has_entries(&entry.path()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Production disk enumeration for the destination screen.
@@ -1155,6 +1195,47 @@ fn reread_partitions(target: &Path) -> String {
 
 // ---- The install itself -----------------------------------------
 
+/// Total bytes of regular files under `dir` (symlinks counted
+/// at their link length, never followed). Staging trees only.
+fn tree_bytes(dir: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| format!("read staged dir {} for size check: {e}", dir.display()))?
+    {
+        let entry = entry.map_err(|e| format!("read staged entry in {}: {e}", dir.display()))?;
+        let meta = std::fs::symlink_metadata(entry.path())
+            .map_err(|e| format!("stat staged entry {}: {e}", entry.path().display()))?;
+        if meta.file_type().is_dir() {
+            total = total.saturating_add(tree_bytes(&entry.path())?);
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+/// Refuse, before the target is touched, a payload that cannot
+/// fit its partition. Without this the fit is only discovered
+/// mid-wipe: ESP writes fail after the GPT and format, and
+/// `mke2fs -d` fails after root-a's predecessors are already
+/// on the disk -- an install that could never succeed has
+/// still erased the operator's disk. `margin` covers
+/// filesystem metadata, directory entries and cluster slack.
+fn check_payload_fits(
+    what: &str,
+    payload_bytes: u64,
+    partition_bytes: u64,
+    margin_bytes: u64,
+) -> Result<(), String> {
+    let need = payload_bytes.saturating_add(margin_bytes);
+    if need > partition_bytes {
+        return Err(format!(
+            "{what} payload is {payload_bytes} bytes (+{margin_bytes} filesystem              margin) but its partition is {partition_bytes} bytes; refusing              before touching the target (enlarge the partition or shrink the payload)"
+        ));
+    }
+    Ok(())
+}
+
 /// Progress stages, in order, as plain lines for the hub
 /// progress screen / CLI log. Percent is stage-weighted, not
 /// byte-measured; the wording says what is happening now.
@@ -1329,6 +1410,44 @@ pub fn run_install(
             &generated_initrd
         }
     };
+
+    // Preflight: every payload must fit its partition before
+    // the first byte lands on the target (see check_payload_fits).
+    let file_len = |label: &str, path: &Path| -> Result<u64, String> {
+        std::fs::metadata(path)
+            .map(|meta| meta.len())
+            .map_err(|e| format!("stat {label} {}: {e}", path.display()))
+    };
+    let mut esp_payload = bootloader_bytes.len() as u64
+        + SlotState::default().render().len() as u64
+        + file_len("kernel", &plan.kernel)?
+        + file_len("initrd", initrd_path)?;
+    for bytes in [&shim_bytes, &mokmanager_bytes, &sb_cert_bytes]
+        .into_iter()
+        .flatten()
+    {
+        esp_payload += bytes.len() as u64;
+    }
+    check_payload_fits(
+        "ESP",
+        esp_payload,
+        layout.partitions[0].size_bytes(SECTOR),
+        esp_payload / 16 + 2 * 1024 * 1024,
+    )?;
+    let root_payload = tree_bytes(&staged_root)?;
+    check_payload_fits(
+        "root-a",
+        root_payload,
+        layout.partitions[1].size_bytes(SECTOR),
+        root_payload / 16 + 8 * 1024 * 1024,
+    )?;
+    let var_payload = tree_bytes(&staged_var)?;
+    check_payload_fits(
+        "var",
+        var_payload,
+        layout.partitions[3].size_bytes(SECTOR),
+        var_payload / 16 + 8 * 1024 * 1024,
+    )?;
 
     progress("[25%] Writing the partition table (GPT, pure Rust)...");
     if !block_device {
@@ -1606,6 +1725,67 @@ mod tests {
             .as_deref()
             .is_some_and(|why| why.contains("too small")));
         let _ = std::fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn enumeration_excludes_dm_holders_and_ventoy_efi() {
+        // Regression (run-0455 audit): a LUKS/LVM system disk
+        // mounts as /dev/mapper/*, so the mounts check never
+        // names it, and a Ventoy stick's only boot-sector label
+        // is VTOYEFI on its FAT16 EFI partition. Both were
+        // offered as install targets.
+        let sys = fixture_sys_block("holders");
+        let dev = sys.join("dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        // vda gains a dm holder on partition vda2; vdb is a
+        // Ventoy stick (VTOYEFI label on vdb2).
+        std::fs::create_dir_all(sys.join("vda/vda2/holders")).unwrap();
+        std::fs::write(sys.join("vda/vda2/holders/dm-0"), "").unwrap();
+        std::fs::create_dir_all(sys.join("vdb/vdb2")).unwrap();
+        let mut part = vec![0u8; 4096];
+        part[43..54].copy_from_slice(b"VTOYEFI    ");
+        std::fs::write(dev.join("vdb2"), &part).unwrap();
+        let disks = enumerate_disks_from(
+            &sys,
+            &dev,
+            "/dev/mapper/vg-root / ext4 rw 0 0\n",
+            "Filename Type Size Used Priority\n/dev/mapper/vg-swap partition 1024 0 -2\n",
+        );
+        let by_name = |name: &str| disks.iter().find(|disk| disk.name == name).unwrap();
+        assert!(
+            by_name("vda")
+                .excluded
+                .as_deref()
+                .is_some_and(|why| why.contains("device-mapper")),
+            "{:?}",
+            by_name("vda")
+        );
+        assert!(
+            by_name("vdb")
+                .excluded
+                .as_deref()
+                .is_some_and(|why| why.contains("VTOYEFI")),
+            "{:?}",
+            by_name("vdb")
+        );
+        let _ = std::fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn payload_fit_preflight_refuses_oversize() {
+        assert!(check_payload_fits("ESP", 100, 1000, 100).is_ok());
+        assert!(check_payload_fits("ESP", 950, 1000, 100).is_err());
+        assert!(check_payload_fits("root-a", u64::MAX, 1000, u64::MAX).is_err());
+        let base =
+            std::env::temp_dir().join(format!("oxpure-install-treebytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a"), [0u8; 100]).unwrap();
+        std::fs::write(base.join("sub/b"), [0u8; 23]).unwrap();
+        std::os::unix::fs::symlink("a", base.join("link")).unwrap();
+        // 100 + 23 + link length 1; the link target is not followed.
+        assert_eq!(tree_bytes(&base).unwrap(), 124);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -521,12 +521,24 @@ pub fn open_esp_region(disk_image: &Path, offset: u64, len: u64) -> io::Result<R
 
 /// Format a region as FAT32 with the Oxidation volume label.
 /// (fatfs wrapper; needs the default `esp` feature.)
+///
+/// fatfs silently downgrades the request on small regions
+/// (below roughly 32 MiB the volume comes out FAT12/16, which
+/// UEFI still accepts and [`validate_fat_boot_sector`] accepts);
+/// the production ESP is 512 MiB and always FAT32. Regions too
+/// small to format at all (under 64 KiB) are a clean error, and
+/// a fatfs panic on a degenerate region is converted to
+/// `InvalidData` like every other ESP entry point: formatting
+/// runs after the GPT write on a real disk, so it must never
+/// abort the installer mid-wipe.
 #[cfg(feature = "esp")]
 pub fn format_esp<S: Read + Write + Seek>(region: RegionFile<S>) -> io::Result<()> {
-    let options = fatfs::FormatVolumeOptions::new()
-        .fat_type(fatfs::FatType::Fat32)
-        .volume_label(*b"OXIDATION  ");
-    fatfs::format_volume(region, options)
+    guard_fatfs(|| {
+        let options = fatfs::FormatVolumeOptions::new()
+            .fat_type(fatfs::FatType::Fat32)
+            .volume_label(*b"OXIDATION  ");
+        fatfs::format_volume(region, options)
+    })
 }
 
 /// Write (create or replace) a file on the ESP, creating parent dirs.
@@ -958,6 +970,23 @@ mod tests {
         }
         assert!(validate_fat_boot_sector(&base[..511], REGION).is_err());
         assert!(validate_fat_boot_sector(&[], REGION).is_err());
+    }
+
+    #[cfg(feature = "esp")]
+    #[test]
+    fn format_tiny_and_unaligned_regions_error_not_panic() {
+        // Degenerate sizes are clean errors; unaligned and
+        // small-but-formattable sizes produce a volume our own
+        // pre-validation accepts (FAT12/16 below ~32 MiB).
+        for len in [0u64, 512, 4096] {
+            let region = RegionFile::new(Cursor::new(vec![0u8; len as usize]), 0, len);
+            assert!(format_esp(region).is_err(), "len {len} must refuse");
+        }
+        for len in [1024 * 1024u64, 33 * 1024 * 1024 + 12345] {
+            let mut image = vec![0u8; len as usize];
+            format_esp(RegionFile::new(Cursor::new(&mut image[..]), 0, len)).unwrap();
+            validate_fat_boot_sector(&image[..512], len).unwrap();
+        }
     }
 
     #[cfg(feature = "esp")]
