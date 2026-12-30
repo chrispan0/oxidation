@@ -615,12 +615,38 @@ impl Handler {
         method: &str,
         reason: &str,
     ) -> Result<Auth, russh::Error> {
+        self.reject_signed_inner(user, method, reason, true)
+    }
+
+    /// Signed failure the privsep monitor has already recorded
+    /// against the penalty table (a rejected evidence decision):
+    /// the worker must not report it over IPC a second time, or
+    /// one failure would count twice toward the ban threshold,
+    /// unlike the same failure in the single-process daemon.
+    fn reject_signed_recorded_by_monitor(
+        &mut self,
+        user: &str,
+        method: &str,
+        reason: &str,
+    ) -> Result<Auth, russh::Error> {
+        self.reject_signed_inner(user, method, reason, false)
+    }
+
+    fn reject_signed_inner(
+        &mut self,
+        user: &str,
+        method: &str,
+        reason: &str,
+        report_to_monitor: bool,
+    ) -> Result<Auth, russh::Error> {
         self.signed_failures += 1;
         self.auth_attempts.fetch_add(1, Ordering::SeqCst);
         self.signed_failures_shared.fetch_add(1, Ordering::SeqCst);
         if let Some(ipc) = &self.state.privsep {
             // Penalties and audit are the monitor's in privsep mode.
-            ipc.auth_failure(true);
+            if report_to_monitor {
+                ipc.auth_failure(true);
+            }
             let auth = self.reject(user, method, reason);
             if self.signed_failures >= self.state.config.max_auth_attempts {
                 return Err(russh::Error::Disconnect);
@@ -1203,7 +1229,35 @@ impl russh::server::Handler for Handler {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
-        Ok(self.reject(user, "none", "publickey-only"))
+        // Register the none-auth method query as an unsigned
+        // attempt. A session that completes key exchange and then
+        // ends without offering a key is an unauthenticated
+        // session like a probe-only one (one session failure at
+        // session end), not a pre-auth drop counted double; only
+        // a connection with no auth interaction at all keeps the
+        // double weight. A session that goes on to authenticate
+        // is unaffected: success clears the count and session-end
+        // accounting only runs for unauthenticated endings, so
+        // the none-auth reject every normal client receives first
+        // never accrues toward a ban.
+        self.auth_attempts.fetch_add(1, Ordering::SeqCst);
+        self.probe_failures += 1;
+        if let Some(ipc) = &self.state.privsep {
+            ipc.auth_failure(false);
+        }
+        let auth = self.reject(user, "none", "publickey-only");
+        if self.probe_failures > 32 {
+            log(
+                "auth_disconnect",
+                &format!(
+                    "peer={} probe_failures={}",
+                    self.peer_text(),
+                    self.probe_failures
+                ),
+            );
+            return Err(russh::Error::Disconnect);
+        }
+        Ok(auth)
     }
 
     async fn auth_password(&mut self, user: &str, _password: &str) -> Result<Auth, Self::Error> {
@@ -1264,7 +1318,11 @@ impl russh::server::Handler for Handler {
             // approve itself: no Decision, no session.
             return match ipc.evidence(user, &fingerprint) {
                 Ok(info) => Ok(self.accept(info)),
-                Err(reason) => self.reject_signed(user, "publickey", &reason),
+                // The monitor recorded this signed failure when
+                // it rejected the evidence; reporting it again
+                // would double-count it (see
+                // reject_signed_recorded_by_monitor).
+                Err(reason) => self.reject_signed_recorded_by_monitor(user, "publickey", &reason),
             };
         }
         match self.check_key(user, &fingerprint) {

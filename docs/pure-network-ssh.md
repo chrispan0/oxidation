@@ -45,7 +45,10 @@ Production gates added for Pure:
 
 - **Per-source penalties** (`penalty.rs`): signed failures
   accumulate per IP (default 5 in 10 min → 60 s ban, doubling to
-  1 h cap); pre-auth drops count double (the `crash` analogue);
+  1 h cap); a session that ends unauthenticated after only
+  unsigned interaction (none-auth query and/or key probes) counts
+  one failure, while a connection with no auth interaction at
+  all counts double (the `crash` analogue);
   failures aggregate per /24 (v4) and /64 (v6) so address rotation
   inside a block does not reset the budget; a success clears the
   IP count but not the subnet count; hammering during a ban does

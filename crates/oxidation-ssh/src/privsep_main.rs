@@ -1779,3 +1779,133 @@ fn run_piped_helper(
     let _ = input_thread.join();
     Ok(())
 }
+
+#[cfg(test)]
+mod penalty_accounting_tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::server::Handler as RusshHandler;
+
+    use super::*;
+    use crate::{Account, Handler, State};
+
+    fn make_handler(privsep: Option<Arc<WorkerIpc>>) -> Handler {
+        let config = BetaConfig {
+            admin_user: "oxadmin".into(),
+            ..BetaConfig::default()
+        };
+        Handler {
+            state: Arc::new(State {
+                config,
+                account: Account {
+                    name: "oxadmin".into(),
+                    uid: 1001,
+                    gid: 1001,
+                    home: PathBuf::from("/nonexistent"),
+                    shell: PathBuf::from("/bin/bash"),
+                },
+                host_key: PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])),
+                host_fingerprint: String::new(),
+                authorized_keys_path: PathBuf::from("/nonexistent/authorized_keys"),
+                penalties: Arc::new(oxidation_ssh::penalty::Penalties::default()),
+                audit: Arc::new(oxidation_ssh::audit::AuditChain::new()),
+                audit_file: None,
+                worker_account: None,
+                host_key_bytes: Vec::new(),
+                privsep,
+                config_path: PathBuf::from("/nonexistent/config"),
+            }),
+            peer: Some("127.0.0.1:12345".parse().unwrap()),
+            auth: None,
+            authed: Arc::new(AtomicBool::new(false)),
+            auth_attempts: Arc::new(AtomicUsize::new(0)),
+            signed_failures_shared: Arc::new(AtomicUsize::new(0)),
+            channel: None,
+            channel_handle: None,
+            pty: None,
+            env: HashMap::new(),
+            signed_failures: 0,
+            probe_failures: 0,
+        }
+    }
+
+    fn ipc_pair() -> (Arc<WorkerIpc>, UnixStream) {
+        let (worker, monitor) = UnixStream::pair().unwrap();
+        (
+            Arc::new(WorkerIpc {
+                stream: Mutex::new(worker),
+                conn_id: 1,
+                nonce: "test-nonce".into(),
+                session_token: Mutex::new(None),
+            }),
+            monitor,
+        )
+    }
+
+    fn auth_none(handler: &mut Handler) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(<Handler as RusshHandler>::auth_none(handler, "oxadmin"))
+            .unwrap();
+    }
+
+    /// The none-auth reject every client receives first must
+    /// register as an unsigned attempt, so a session ending there
+    /// is one session failure, not a double-weight pre-auth drop.
+    #[test]
+    fn none_auth_registers_unsigned_attempt() {
+        let mut handler = make_handler(None);
+        auth_none(&mut handler);
+        assert_eq!(handler.auth_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.probe_failures, 1);
+        assert_eq!(handler.signed_failures, 0);
+    }
+
+    /// In privsep mode the monitor learns about the none-auth
+    /// interaction as an unsigned failure, so its session-end
+    /// accounting classifies a none-only session the same way.
+    #[test]
+    fn none_auth_reports_unsigned_failure_to_monitor() {
+        let (ipc, mut monitor) = ipc_pair();
+        let mut handler = make_handler(Some(ipc));
+        auth_none(&mut handler);
+        assert_eq!(
+            read_message(&mut monitor).unwrap(),
+            Some(IpcMessage::AuthFailure { signed: false })
+        );
+    }
+
+    /// A signed failure the monitor already recorded (rejected
+    /// evidence) must not be reported over IPC again: one failure
+    /// counts once toward the threshold. A worker-observed signed
+    /// failure (password, certificate) is still reported.
+    #[test]
+    fn monitor_recorded_signed_failure_is_not_reported_twice() {
+        let (ipc, mut monitor) = ipc_pair();
+        monitor
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut handler = make_handler(Some(ipc));
+        handler
+            .reject_signed_recorded_by_monitor("oxadmin", "publickey", "monitor-rejected")
+            .unwrap();
+        assert_eq!(handler.signed_failures, 1);
+        assert!(
+            read_message(&mut monitor).is_err(),
+            "monitor-recorded failure was reported over IPC again"
+        );
+        handler
+            .reject_signed("oxadmin", "password", "password-auth-disabled")
+            .unwrap();
+        assert_eq!(handler.signed_failures, 2);
+        assert_eq!(
+            read_message(&mut monitor).unwrap(),
+            Some(IpcMessage::AuthFailure { signed: true })
+        );
+    }
+}
