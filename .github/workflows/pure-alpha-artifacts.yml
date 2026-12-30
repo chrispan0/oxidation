@@ -153,15 +153,45 @@ jobs:
       # mke2fs (documented C exception, live initramfs only,
       # stripped from the installed root). pure-build-vm.sh
       # fails closed without both.
-      - name: Build oxidation-boot.efi (UEFI) and static mke2fs
+      #
+      # mke2fs is built in a digest-pinned Alpine container,
+      # NOT with the runner's musl-tools: e2fsprogs includes
+      # <linux/unistd.h>, which a glibc host's musl-gcc sysroot
+      # does not provide, and pointing it at the host headers
+      # breaks configure (both measured 2026-12-29 on Ubuntu
+      # 24.04 + musl-tools). Alpine's musl gcc + linux-headers
+      # is the native path. The image is pinned by digest like
+      # the actions above (Alpine 3.25.1 at pin time); apk
+      # packages are unpinned, following the pure-arm64
+      # precedent. build-mke2fs.sh verifies the pinned
+      # e2fsprogs tarball SHA256 and the static linkage; the
+      # host re-checks static + records size/sha256 below, and
+      # pure-build-vm.sh enforces the size budget.
+      - name: Build oxidation-boot.efi (UEFI) and static mke2fs (Alpine)
         run: |
           set -euo pipefail
           rustup target add x86_64-unknown-uefi
           (cd boot/oxidation-boot && cargo build --release --locked \
             --target x86_64-unknown-uefi)
           ls -lh boot/oxidation-boot/target/x86_64-unknown-uefi/release/oxidation-boot.efi
-          CC=x86_64-linux-musl-gcc OUT="$RUNNER_TEMP/installer-build" \
-            packaging/installer/build-mke2fs.sh
+          mkdir -p "$RUNNER_TEMP/installer-build"
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$RUNNER_TEMP/installer-build:/out" \
+            -w /src \
+            alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
+            sh -ec '
+              apk add --no-cache build-base linux-headers curl file
+              OUT=/out JOBS=4 packaging/installer/build-mke2fs.sh
+            '
+          file "$RUNNER_TEMP/installer-build/mke2fs"
+          case "$(file -b "$RUNNER_TEMP/installer-build/mke2fs")" in
+            *"static-pie linked"*|*"statically linked"*) ;;
+            *) echo "::error::mke2fs is not static"; exit 1 ;;
+          esac
+          ls -lh "$RUNNER_TEMP/installer-build/mke2fs"
+          cat "$RUNNER_TEMP/installer-build/mke2fs.size" \
+              "$RUNNER_TEMP/installer-build/mke2fs.sha256"
 
       # Pinned third-party base-system binaries, built by the same
       # packaging scripts shared with the VM builder: uutils coreutils

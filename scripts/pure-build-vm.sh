@@ -479,7 +479,9 @@ elif [ "${OX_PURE_ALLOW_NO_INSTALLER:-0}" = "1" ]; then
 else
   echo "FAIL: live installer payload missing (OX_PURE_BOOT_EFI and OX_PURE_MKE2FS_BIN)" >&2
   echo "Build them: (cd boot/oxidation-boot && cargo build --release --target x86_64-unknown-uefi)" >&2
-  echo "            OUT=output/installer packaging/installer/build-mke2fs.sh" >&2
+  echo "            static mke2fs in the pinned Alpine builder (see the" >&2
+  echo "            header of packaging/installer/build-mke2fs.sh; a glibc" >&2
+  echo "            host's musl-tools cannot build it)" >&2
   echo "or set OX_PURE_ALLOW_NO_INSTALLER=1 for a live-only proof build." >&2
   exit 1
 fi

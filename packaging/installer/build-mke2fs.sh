@@ -7,11 +7,30 @@
 # installed system neither ships nor needs e2fsprogs.
 #
 # Pinned source, SHA256-verified on every run (a poisoned
-# cache fails closed). Static musl like every Pure binary:
-# in a rust:alpine builder CC is musl gcc natively; on a glibc
-# host set CC=x86_64-linux-musl-gcc (musl-tools).
+# cache fails closed). Static musl like every Pure binary,
+# built where musl is native: an Alpine builder (gcc +
+# musl-dev + linux-headers). Do NOT build it on a glibc host
+# with CC=x86_64-linux-musl-gcc (musl-tools): e2fsprogs
+# includes <linux/unistd.h>, which the musl sysroot does not
+# ship, and pointing it at the host headers breaks configure
+# (both measured 2026-12-29, Ubuntu 24.04 + musl-tools). CI
+# builds it in a digest-pinned Alpine container
+# (.github/workflows/pure-alpha-artifacts.yml). Locally:
 #
-# Usage: OUT=output/installer packaging/installer/build-mke2fs.sh
+#   mkdir -p output/installer
+#   docker run --rm -v "$PWD:/src:ro" \
+#     -v "$PWD/output/installer:/out" -w /src \
+#     alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e sh -ec '
+#       apk add --no-cache build-base linux-headers curl file
+#       OUT=/out packaging/installer/build-mke2fs.sh'
+#
+# (Alpine 3.25.1 at pin time; keep this digest in step with
+# the workflow.) The output files are root-owned in the
+# container; that is fine for pure-build-vm.sh, which only
+# reads/installs the binary.
+#
+# Usage (inside the Alpine builder):
+#   OUT=/out packaging/installer/build-mke2fs.sh
 # Writes $OUT/mke2fs (stripped, static) + size/sha256 records.
 set -eu
 

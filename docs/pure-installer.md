@@ -321,7 +321,10 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
 - ext4 formatting/population is `mke2fs -d` (C, e2fsprogs) under
   the documented exception in docs/pure-boot-update.md:
   build hosts and the live initramfs only (static, pinned
-  e2fsprogs, packaging/installer/build-mke2fs.sh), stripped
+  e2fsprogs, packaging/installer/build-mke2fs.sh; built in a
+  digest-pinned Alpine container in CI, because a glibc
+  host's musl-tools sysroot has no `linux/unistd.h` for
+  e2fsprogs, measured 2026-12-29), stripped
   from the installed root, fixed argv, gated by
   tests/pure-c-exceptions.sh. The guard's
   kernel handoff is direct nfnetlink (no `nft` binary).
