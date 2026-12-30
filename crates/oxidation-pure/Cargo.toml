@@ -36,7 +36,7 @@ rustix = { version = "1", features = ["mount", "system", "fs", "process", "termi
 # in the tree via russh; Ed25519 only, no RSA/ECDSA code.
 ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519"] }
 # Console password hashing at install/firstboot time (Argon2id).
-argon2 = "0.5"
+argon2 = "0.6"
 
 [lints]
 workspace = true
