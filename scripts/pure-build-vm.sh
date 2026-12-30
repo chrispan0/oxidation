@@ -411,7 +411,8 @@ install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
 # libselinux and no extra binary. Same in pure-build-rootfs.sh.
 ln -s oxctl "$ROOTFS/bin/getenforce"
 ln -s oxctl "$ROOTFS/bin/sestatus"
-# Operator tools clear/ping/nslookup/host/ss/free: argv0 symlinks to the
+# Operator tools clear/ping/nslookup/host/ss/free/dmesg/lsblk/lscpu:
+# argv0 symlinks to the
 # in-tree oxidation-net-tools multicall (docs/pure-tools.md).
 # Required-binary lists below fail closed when it is missing;
 # the Dec 29 VM test found a login shell with none of the
@@ -423,7 +424,7 @@ if [ "$net_tools_size" -gt "${OX_PURE_NET_TOOLS_BUDGET_BYTES:-1000000}" ]; then
   echo "FAIL: oxidation-net-tools $net_tools_size bytes exceeds budget ${OX_PURE_NET_TOOLS_BUDGET_BYTES:-1000000}" >&2
   exit 1
 fi
-for tool in clear ping nslookup host ss free; do
+for tool in clear ping nslookup host ss free dmesg lsblk lscpu; do
   ln -s oxidation-net-tools "$ROOTFS/bin/$tool"
 done
 # A/B update/rollback (docs/pure-boot-update.md): oxctl update/

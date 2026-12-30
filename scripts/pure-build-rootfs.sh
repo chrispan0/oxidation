@@ -135,7 +135,8 @@ if [ -f "$out/usr/bin/oxctl" ]; then
   ln -s oxctl "$out/usr/bin/getenforce"
   ln -s oxctl "$out/usr/bin/sestatus"
 fi
-# Operator tools clear/ping/nslookup/host/ss/free: argv0 symlinks to the
+# Operator tools clear/ping/nslookup/host/ss/free/dmesg/lsblk/lscpu:
+# argv0 symlinks to the
 # in-tree oxidation-net-tools multicall (installed by the
 # oxidation-* glob above; docs/pure-tools.md). Fail closed when
 # absent, like oxidation-wpa: the Dec 29 VM test found a login
@@ -149,7 +150,7 @@ if [ -f "$out/usr/bin/oxidation-net-tools" ]; then
     echo "ERROR: oxidation-net-tools $net_tools_size bytes exceeds budget $net_tools_budget" >&2
     fail=1
   fi
-  for tool in clear ping nslookup host ss free; do
+  for tool in clear ping nslookup host ss free dmesg lsblk lscpu; do
     ln -s oxidation-net-tools "$out/usr/bin/$tool"
   done
 else

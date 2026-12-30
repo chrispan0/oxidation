@@ -271,7 +271,7 @@ Six layers, all recorded, none overstated:
    tools dir without them records skips). `tests/pure-tools-conformance-check.sh` covers the
    accounting (deleted/duplicated case, skip without reason).
 
-## clear, ping, nslookup, host, ss, free: oxidation-net-tools (in-tree)
+## clear, ping, nslookup, host, ss, free, dmesg, lsblk, lscpu: oxidation-net-tools (in-tree)
 
 The five families above are upstream Rust tools. `clear`,
 `ping` and `nslookup` are not: clear is ncurses, ping is
@@ -283,8 +283,9 @@ DNS. They are implemented in-tree as one multicall binary,
 `nslookup`, the oxctl getenforce pattern), zero `unsafe` under
 the workspace deny. Both rootfs builders fail closed without
 it; budget 1,000,000 B installed/stripped
-(`OX_PURE_NET_TOOLS_BUDGET_BYTES`), measured 664,344 B
-2026-12-29 (rust:alpine, workspace release profile).
+(`OX_PURE_NET_TOOLS_BUDGET_BYTES`), measured 934,680 B
+2026-12-29 with all nine tools (rust:alpine, workspace
+release profile).
 
 - **clear** writes the ANSI sequences directly — the guest
   ships no terminfo database. Bytes measured against
@@ -336,13 +337,47 @@ it; budget 1,000,000 B installed/stripped
   `free` reads `/proc/meminfo` with current procps arithmetic
   (used = total - available; buff/cache = buffers + cached +
   SReclaimable): default KiB, `-h/-b/-k/-m/-g/-t`; `-w`
+  refused by name.
+- **dmesg, lsblk, lscpu** joined the same multicall
+  2026-12-29, closing the util-linux part of that audit:
+  "what did the kernel say", "which disk is which" and "what
+  CPU is this" had no in-guest answer either. Same fail-closed
+  symlink wiring in both builders, same 1,000,000 B budget.
+  `dmesg` streams `/dev/kmsg` records non-blocking (default
+  boot timestamps, `-t` none, `-T` wall-clock in UTC — the
+  guest ships no timezone database, a named divergence from
+  util-linux local time — `-l`/`-f` level/facility filters,
+  `-k`/`-u`, `-x` decode, `-r` raw, `-w` follow). There is
+  no `/proc/kmsg` fallback, because reading it consumes
+  records belonging to the system logger; clearing the
+  buffer and console-level changes are refused by name.
+  With the Pure CIS baseline `kernel.dmesg_restrict=1` the
+  unprivileged admin cannot read the buffer (no setuid, no
+  file capabilities anywhere in Pure), so `dmesg` refuses
+  precisely, naming the restriction and the way out
+  (root/sudo, or an operator decision to relax the sysctl);
+  the SELinux policy already allows `admin_t` to read the
+  `dev_t` character device `/dev/kmsg` carries, so SELinux
+  is not the gate. `lsblk` builds the disk/partition/
+  device-mapper tree from `/sys/block` holder topology with
+  mountpoints from `/proc/self/mountinfo` (bind mounts of
+  subdirectories not listed, `[SWAP]` from `/proc/swaps`):
+  default `NAME MAJ:MIN RM SIZE RO TYPE MOUNTPOINTS`, `-o`
+  column selection from that set, `-d/-l/-n/-b/-p/-i/-a`,
+  device operands. `-f` is refused by name: filesystem
+  type/UUID/label needs a blkid probe of every device and
+  no reusable probe exists in-tree. `lscpu` reads
+  `/proc/cpuinfo` plus sysfs topology/cpufreq/cache/NUMA/
+  vulnerability data in util-linux field order, with `-J`
+  JSON in the same shape; DMI/BIOS fields and the hypervisor
+  vendor name are named gaps (root-only data and a CPUID
+  leaf respectively), and the per-CPU `-e`/`-p` table is
   refused by name. Still missing after this batch, named:
   an editor (`vi`/`nano`; helix is the candidate in
   pure-libc.md, size decides), a pager (`less`/`more`),
-  `watch`, `dmesg`, `lsblk`/`lscpu`, `traceroute`, `dig`,
-  `last`. `uptime`/`who`/`users` are coreutils applets and
-  `ps`/`ip` are oxidation-init argv0 modes, so those are
-  present already.
+  `watch`, `traceroute`, `dig`, `last`. `uptime`/`who`/
+  `users` are coreutils applets and `ps`/`ip` are
+  oxidation-init argv0 modes, so those are present already.
 
 ## Known alpha gaps (named, not hidden)
 
