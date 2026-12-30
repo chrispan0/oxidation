@@ -213,7 +213,11 @@ pub fn valid_hostname(name: &str) -> bool {
         })
 }
 
-fn validate_static(addr: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>) -> Result<(), String> {
+pub(crate) fn validate_static(
+    addr: Ipv4Addr,
+    prefix: u8,
+    gateway: Option<Ipv4Addr>,
+) -> Result<(), String> {
     if prefix == 0 || prefix > 32 {
         return Err(format!("seed network: prefix /{prefix} out of range"));
     }

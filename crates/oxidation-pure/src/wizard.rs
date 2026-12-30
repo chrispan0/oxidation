@@ -7,6 +7,10 @@
 //!   supplied one, and only on a local console TTY (the caller
 //!   checks `is_terminal` on `/dev/console`; there is no network
 //!   path into this code, networking is still withheld).
+//! - Offers Live / trial vs Install to disk first when the
+//!   live installer payload is present (the hub installer in
+//!   [`crate::installer_hub`]); without the payload (installed
+//!   root) Install honestly says to boot the live media.
 //! - Prompts for the admin username and hostname, then one
 //!   credential: paste an SSH public key, or set your own
 //!   console password (echo off, typed twice). Passwords are
@@ -86,7 +90,7 @@ pub const MAX_WIZARD_PASSWORD: usize = 256;
 /// cannot promise the compiler keeps the fill, but the buffer
 /// is overwritten before it is freed rather than returned to
 /// the allocator intact.
-fn wipe(secret: String) {
+pub(crate) fn wipe(secret: String) {
     let mut bytes = secret.into_bytes();
     bytes.fill(0);
 }
@@ -104,7 +108,7 @@ fn retry_hint(attempt: usize) -> String {
     }
 }
 
-fn prompt_validated<F>(
+pub(crate) fn prompt_validated<F>(
     io: &mut dyn WizardIo,
     label: &str,
     default: &str,
@@ -193,7 +197,7 @@ fn prompt_keys(io: &mut dyn WizardIo) -> Result<Vec<String>, WizardError> {
     Ok(keys)
 }
 
-fn prompt_set_password(io: &mut dyn WizardIo) -> Result<String, WizardError> {
+pub(crate) fn prompt_set_password(io: &mut dyn WizardIo) -> Result<String, WizardError> {
     // Rules before entry, not after a refusal: on tty0 the
     // operator cannot scroll back to a doc, and a hidden-input
     // prompt with no stated floor/max reads as broken when a
@@ -277,12 +281,94 @@ fn format_idle_limit(idle_timeout: Duration) -> String {
 /// operator knows how long a prompt may sit unanswered. On
 /// `Ok` the caller writes the identity to var; on any `Err`
 /// nothing has been written.
+/// What the operator chose at step 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WizardResult {
+    /// Live / trial identity to write to (ephemeral) var.
+    Identity(SeedConfig),
+    /// Install to disk: caller runs the hub installer on the
+    /// same console IO, then either reboots or comes back for
+    /// live setup with [`run_wizard_live_only`].
+    Install,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WizardMode {
+    /// Ask live vs install; install only when payload present.
+    Ask { install_available: bool },
+    /// Step 1 already decided (after the hub): live only.
+    LiveOnly,
+}
+
 pub fn run_wizard(
     io: &mut dyn WizardIo,
     default_admin: &str,
     default_hostname: &str,
     idle_timeout: Duration,
 ) -> Result<SeedConfig, WizardError> {
+    match run_wizard_mode(
+        io,
+        default_admin,
+        default_hostname,
+        idle_timeout,
+        WizardMode::Ask {
+            install_available: false,
+        },
+    )? {
+        WizardResult::Identity(seed) => Ok(seed),
+        WizardResult::Install => Err(WizardError::Aborted(
+            "install chosen but no installer payload in this boot".to_string(),
+        )),
+    }
+}
+
+/// Wizard with the install choice enabled when
+/// `install_available` (live payload present in this rootfs).
+pub fn run_wizard_choice(
+    io: &mut dyn WizardIo,
+    default_admin: &str,
+    default_hostname: &str,
+    idle_timeout: Duration,
+    install_available: bool,
+) -> Result<WizardResult, WizardError> {
+    run_wizard_mode(
+        io,
+        default_admin,
+        default_hostname,
+        idle_timeout,
+        WizardMode::Ask { install_available },
+    )
+}
+
+/// Live-only wizard after the hub installer (installed and
+/// continuing live, or backed out): step 1 is not asked again.
+pub fn run_wizard_live_only(
+    io: &mut dyn WizardIo,
+    default_admin: &str,
+    default_hostname: &str,
+    idle_timeout: Duration,
+) -> Result<SeedConfig, WizardError> {
+    match run_wizard_mode(
+        io,
+        default_admin,
+        default_hostname,
+        idle_timeout,
+        WizardMode::LiveOnly,
+    )? {
+        WizardResult::Identity(seed) => Ok(seed),
+        WizardResult::Install => Err(WizardError::Aborted(
+            "install is not offered in live-only setup".to_string(),
+        )),
+    }
+}
+
+fn run_wizard_mode(
+    io: &mut dyn WizardIo,
+    default_admin: &str,
+    default_hostname: &str,
+    idle_timeout: Duration,
+    mode: WizardMode,
+) -> Result<WizardResult, WizardError> {
     // Defaults are rendered into prompts and accepted on an
     // empty answer, so they must pass the same validation as
     // typed answers before either happens: an unvalidated
@@ -295,8 +381,8 @@ pub fn run_wizard(
             "invalid default admin user or hostname; nothing was written".to_string(),
         ));
     }
-    match run_wizard_steps(io, default_admin, default_hostname, idle_timeout) {
-        Ok(seed) => Ok(seed),
+    match run_wizard_steps(io, default_admin, default_hostname, idle_timeout, mode) {
+        Ok(result) => Ok(result),
         Err(error) => {
             // The caller only logs OXIDATION_FIRSTBOOT_FAIL; on
             // a bare tty0 that is not a recovery path. State it
@@ -319,7 +405,8 @@ fn run_wizard_steps(
     default_admin: &str,
     default_hostname: &str,
     idle_timeout: Duration,
-) -> Result<SeedConfig, WizardError> {
+    mode: WizardMode,
+) -> Result<WizardResult, WizardError> {
     io.say(&format!(
         "\nOxidation Pure first-boot setup\n\
          ===============================\n\
@@ -335,64 +422,81 @@ fn run_wizard_steps(
          written until step 4.\n\n",
         format_idle_limit(idle_timeout)
     ));
-    // Live vs install, stated up front: this ISO is live media,
-    // there is no Anaconda-style install yet. Offering a fake
-    // install would be worse than saying so (E490, 2026-12-25).
-    for attempt in 0..MAX_ATTEMPTS {
-        io.say(
-            "Step 1 of 4: how do you want to run Oxidation Pure?\n\
-             \x20 1) Live / trial (alpha): set up now and use it until\n\
-             \x20    reboot -- console/SSH login and network services\n\
-             \x20    for this boot only. Nothing is installed to disk,\n\
-             \x20    your disks are not touched, and the identity is\n\
-             \x20    gone on reboot (setup runs again next boot)\n\
-             \x20 2) Install to disk (not enabled in this alpha)\n",
-        );
-        let choice = io.prompt("Choose 1 or 2 [1]: ")?;
-        match choice.trim() {
-            "" | "1" => break,
-            "2" => {
-                io.say(
-                    "\nInstall to a real disk is not enabled in this\n\
-                     alpha yet -- there is no disk picker and nothing\n\
-                     will be erased or written. The installer currently\n\
-                     writes disk images only; installing onto a physical\n\
-                     disk is a beta gate.\n\
-                     Your disks have not been touched. Live / trial\n\
-                     still gives you a full\n\
-                     login and network services until reboot.\n\n",
-                );
-                // A typo here ("live", "ok") is not a decline:
-                // retry in place, bounded, instead of aborting
-                // the whole setup. Only an explicit no declines.
-                let mut continued = false;
-                for cont_attempt in 0..MAX_ATTEMPTS {
-                    let cont = io.prompt("Continue with live / trial setup? [Y/n]: ")?;
-                    match cont.trim().to_ascii_lowercase().as_str() {
-                        "" | "y" | "yes" => {
-                            continued = true;
-                            break;
+    // Live vs install, stated up front. With the live payload
+    // present, Install runs the hub installer (destination,
+    // network, admin, summary, typed disk-name confirmation);
+    // without it (installed root, payload stripped) Install
+    // honestly says to boot the live media instead of offering
+    // a fake install (E490, 2026-12-25).
+    if let WizardMode::Ask { install_available } = mode {
+        for attempt in 0..MAX_ATTEMPTS {
+            io.say(if install_available {
+                "Step 1 of 4: how do you want to run Oxidation Pure?\n\
+                 \x20 1) Live / trial: set up now and use it until\n\
+                 \x20    reboot -- console/SSH login and network services\n\
+                 \x20    for this boot only. Nothing is installed to disk,\n\
+                 \x20    your disks are not touched, and the identity is\n\
+                 \x20    gone on reboot (setup runs again next boot)\n\
+                 \x20 2) Install to disk: erase a disk you choose and\n\
+                 \x20    install Oxidation Pure permanently. The hub\n\
+                 \x20    installer asks destination, network and admin,\n\
+                 \x20    and nothing is written until you type the disk\n\
+                 \x20    name at the summary\n"
+            } else {
+                "Step 1 of 4: how do you want to run Oxidation Pure?\n\
+                 \x20 1) Live / trial: set up now and use it until\n\
+                 \x20    reboot -- console/SSH login and network services\n\
+                 \x20    for this boot only. Nothing is installed to disk,\n\
+                 \x20    your disks are not touched, and the identity is\n\
+                 \x20    gone on reboot (setup runs again next boot)\n\
+                 \x20 2) Install to disk (not available in this boot)\n"
+            });
+            let choice = io.prompt("Choose 1 or 2 [1]: ")?;
+            match choice.trim() {
+                "" | "1" => break,
+                "2" if install_available => return Ok(WizardResult::Install),
+                "2" => {
+                    io.say(
+                        "\nInstall to disk is not available in this boot:\n\
+                         this rootfs carries no installer payload (it is\n\
+                         stripped from installed systems). Boot the\n\
+                         Oxidation Pure live ISO / USB and choose Install\n\
+                         there. Your disks have not been touched.\n\
+                         Live / trial still gives you a full login and\n\
+                         network services until reboot.\n\n",
+                    );
+                    // A typo here ("live", "ok") is not a decline:
+                    // retry in place, bounded, instead of aborting
+                    // the whole setup. Only an explicit no declines.
+                    let mut continued = false;
+                    for cont_attempt in 0..MAX_ATTEMPTS {
+                        let cont = io.prompt("Continue with live / trial setup? [Y/n]: ")?;
+                        match cont.trim().to_ascii_lowercase().as_str() {
+                            "" | "y" | "yes" => {
+                                continued = true;
+                                break;
+                            }
+                            "n" | "no" => break,
+                            _ => io.say(&format!(
+                                "  Answer y to continue live, or n to stop; {}.\n",
+                                retry_hint(cont_attempt)
+                            )),
                         }
-                        "n" | "no" => break,
-                        _ => io.say(&format!(
-                            "  Answer y to continue live, or n to stop; {}.\n",
-                            retry_hint(cont_attempt)
-                        )),
                     }
-                }
-                if continued {
-                    break;
-                }
-                return Err(WizardError::Aborted(
-                    "install to disk not available in alpha; live setup declined".to_string(),
-                ));
-            }
-            _ => {
-                io.say(&format!("  Enter 1 or 2; {}.\n", retry_hint(attempt)));
-                if attempt == MAX_ATTEMPTS - 1 {
+                    if continued {
+                        break;
+                    }
                     return Err(WizardError::Aborted(
-                        "no live/install choice was made".to_string(),
+                        "install not available in this boot; live setup declined".to_string(),
                     ));
+                }
+                _ => {
+                    io.say(&format!("  Enter 1 or 2; {}.\n", retry_hint(attempt)));
+                    if attempt == MAX_ATTEMPTS - 1 {
+                        return Err(WizardError::Aborted(
+                            "no live/install choice was made".to_string(),
+                        ));
+                    }
                 }
             }
         }
@@ -504,7 +608,7 @@ fn run_wizard_steps(
             "confirmation was not YES; nothing was written".to_string(),
         ));
     }
-    Ok(SeedConfig {
+    Ok(WizardResult::Identity(SeedConfig {
         admin_user: Some(admin_user),
         hostname: Some(hostname),
         authorized_keys,
@@ -512,7 +616,7 @@ fn run_wizard_steps(
         static_ipv4: None,
         wifi: None,
         source: SeedSource::Wizard,
-    })
+    }))
 }
 
 // ---- Console line editor -------------------------------------------
@@ -848,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn install_choice_states_alpha_gap_then_live() {
+    fn install_choice_without_payload_states_gap_then_live() {
         let mut io = MockIo::new(
             &["2", "", "", "", "2", "YES"],
             &["correct horse battery", "correct horse battery"],
@@ -856,11 +960,33 @@ mod tests {
         let seed = run(&mut io).unwrap();
         assert!(seed.console_password_hash.is_some());
         assert!(io.said.contains("Live / trial"));
-        assert!(io.said.contains("not enabled in this"));
+        assert!(io.said.contains("not available in this boot"));
         assert!(io.said.contains("disks have not been touched"));
 
         let mut io = MockIo::new(&["2", "n"], &[]);
         assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
+    }
+
+    #[test]
+    fn install_choice_with_payload_returns_install() {
+        let mut io = MockIo::new(&["2"], &[]);
+        let result = run_wizard_choice(
+            &mut io,
+            "oxidation",
+            "oxidation",
+            Duration::from_secs(600),
+            true,
+        )
+        .unwrap();
+        assert_eq!(result, WizardResult::Install);
+        assert!(io.said.contains("Install to disk: erase a disk you choose"));
+        // Live-only after the hub never asks step 1 again.
+        let mut io = MockIo::new(&["", "", "", TEST_PUB, "", "YES"], &[]);
+        let seed =
+            run_wizard_live_only(&mut io, "oxidation", "oxidation", Duration::from_secs(600))
+                .unwrap();
+        assert_eq!(seed.authorized_keys.len(), 1);
+        assert!(!io.said.contains("Step 1 of 4"));
     }
 
     #[test]
@@ -1089,7 +1215,7 @@ mod tests {
         assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
         assert!(io
             .said
-            .contains("Install to disk (not enabled in this alpha)"));
+            .contains("Install to disk (not available in this boot)"));
         assert!(io
             .said
             .contains("press Enter to run first-boot setup again"));

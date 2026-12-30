@@ -193,6 +193,12 @@ pub struct PureConfig {
     /// the timer resets after every answer, so this is not an
     /// overall wizard deadline.
     pub firstboot_wizard_timeout_secs: u64,
+    /// GRUB Install entry (`ox.install=1`): firstboot goes
+    /// straight to the hub installer when the live payload is
+    /// present. Cmdline only; never a pure.conf key, so an
+    /// installed system cannot be configured into reinstalling
+    /// itself at every boot.
+    pub install_first: bool,
     /// Boot-time Wi-Fi from the seeded `wifi.conf`. On by
     /// default; `wifi=off` / `ox.wifi=off` is the wired-only
     /// rescue escape. Absent/malformed/not-0600 config or no
@@ -255,6 +261,7 @@ impl Default for PureConfig {
             firstboot: true,
             firstboot_wizard: true,
             firstboot_wizard_timeout_secs: 600,
+            install_first: false,
             wifi: true,
             admin_user: "oxidation".into(),
             admin_uid: 1000,
@@ -482,6 +489,7 @@ impl PureConfig {
                 }
                 "ox.getty" => self.getty = value != "0",
                 "ox.wizard" => self.firstboot_wizard = value != "off" && value != "0",
+                "ox.install" => self.install_first = value != "off" && value != "0",
                 "ox.wizard_timeout" => {
                     if let Ok(secs) = value.parse::<u64>() {
                         if (5..=3600).contains(&secs) {
@@ -2894,6 +2902,23 @@ pub fn run_pure() -> io::Result<()> {
         "boot phase=var-root elapsed_ms={}",
         boot_start.elapsed().as_millis()
     ));
+    // Adopt an installer/seed-chosen admin name from var
+    // BEFORE relabelling: the relabel map is keyed by admin
+    // name, and an installed disk stages home/<chosen> with
+    // no SELinux labels (ext4 image staging), so relabelling for the
+    // image default would leave the real home var_t and the
+    // admin could not write it / SSH could not read
+    // authorized_keys under enforcing (hub proof 2026-12-29).
+    if let Ok(name) = fs::read_to_string("/var/lib/oxidation/admin-user") {
+        let name = name.trim();
+        if valid_admin_user(name) && name != config.admin_user {
+            log(&format!(
+                "admin user {name} (from var, pre-firstboot; image default {})",
+                config.admin_user
+            ));
+            config.admin_user = name.to_string();
+        }
+    }
     relabel_selinux(&config, &selinux, "pre-firstboot");
     if config.firstboot {
         let uid = config.admin_uid.to_string();
@@ -2937,6 +2962,9 @@ pub fn run_pure() -> io::Result<()> {
             "--seed-wait-secs".into(),
             seed_wait_secs.into(),
         ];
+        if config.install_first {
+            firstboot_args.push("--install-first".into());
+        }
         for console in config.consoles() {
             firstboot_args.push("--wizard-console".into());
             firstboot_args.push(console.to_string_lossy().into_owned());
@@ -2965,6 +2993,8 @@ pub fn run_pure() -> io::Result<()> {
                     config.admin_user
                 ));
                 config.admin_user = name.to_string();
+                // Wizard-chosen name: relabel its home tree too.
+                relabel_selinux(&config, &selinux, "post-adopt");
             }
         }
         // Adopt seed static network config from var unless the

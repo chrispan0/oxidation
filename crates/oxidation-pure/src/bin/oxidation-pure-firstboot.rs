@@ -38,8 +38,12 @@
 //! never a silent fall-through to the wizard.
 
 use oxidation_pure::firstboot::{run_with_options, FirstbootConfig, SeedOptions};
+use oxidation_pure::installer_hub::{run_installer_hub, HubOutcome};
 use oxidation_pure::seed;
-use oxidation_pure::wizard::{run_wizard, ConsoleEvent, LineEditor, WizardError, WizardIo};
+use oxidation_pure::wizard::{
+    run_wizard_choice, run_wizard_live_only, ConsoleEvent, LineEditor, WizardError, WizardIo,
+    WizardResult,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -64,6 +68,10 @@ struct Args {
     /// /dev/console when neither opens as a TTY).
     wizard_consoles: Vec<PathBuf>,
     wizard_timeout_secs: u64,
+    /// `--install-first` (GRUB Install entry, ox.install=1):
+    /// go straight to the hub installer when the live payload
+    /// is present; backing out continues to live setup.
+    install_first: bool,
 }
 
 impl Default for Args {
@@ -84,6 +92,7 @@ impl Default for Args {
             wizard: true,
             wizard_consoles: Vec::new(),
             wizard_timeout_secs: 600,
+            install_first: false,
         }
     }
 }
@@ -138,6 +147,7 @@ fn parse_args() -> Args {
             }
             "--no-seed-wipe" => args.seed_wipe = false,
             "--wizard" => args.wizard = true,
+            "--install-first" => args.install_first = true,
             "--no-wizard" => args.wizard = false,
             "--wizard-console" => {
                 args.wizard_consoles
@@ -155,7 +165,7 @@ fn parse_args() -> Args {
                      [--oxseed-dir DIR] [--nocloud-dir DIR] \
                      [--no-seed-discovery] [--seed-wait-secs N] [--no-seed-wipe] \
                      [--wizard | --no-wizard] [--wizard-console PATH]... \
-                     [--wizard-timeout-secs N]"
+                     [--wizard-timeout-secs N] [--install-first]"
                 );
                 std::process::exit(0);
             }
@@ -1001,6 +1011,82 @@ fn say_on_consoles(paths: &[PathBuf], text: &str) {
     }
 }
 
+/// First-boot console setup: live wizard, or the hub
+/// installer when the operator chooses Install (or booted the
+/// GRUB Install entry). The hub runs on the same mirrored
+/// console IO; installed-and-reboot never returns (direct
+/// reboot syscall: no services or networking exist yet at
+/// firstboot stage, so there is nothing for PID 1 to stop, and
+/// the shutdown-request channel is only polled after firstboot
+/// exits). Backing out of the hub, or continuing live after a
+/// finished install, falls through to live-only setup.
+fn run_setup(
+    io: &mut ConsoleIo,
+    default_admin: &str,
+    wizard_timeout: Duration,
+    install_first: bool,
+) -> Result<seed::SeedConfig, WizardError> {
+    let payload = oxidation_pure::install::live_payload_present(Path::new("/"));
+    if install_first && !payload {
+        io.say(
+            "\nInstall was requested (ox.install=1) but this boot carries\n\
+             no installer payload; boot the Oxidation Pure live ISO / USB\n\
+             to install. Continuing with live / trial setup.\n",
+        );
+    }
+    let choice = if install_first && payload {
+        WizardResult::Install
+    } else {
+        run_wizard_choice(io, default_admin, "oxidation", wizard_timeout, payload)?
+    };
+    match choice {
+        WizardResult::Identity(config) => Ok(config),
+        WizardResult::Install => {
+            let disks = oxidation_pure::install::enumerate_disks();
+            let outcome = run_installer_hub(io, &disks, &mut |answers, progress| {
+                let plan = answers.live_plan(Path::new("/"));
+                println!(
+                    "OXIDATION_INSTALL_START target={} hostname={} admin_user={}",
+                    plan.target.display(),
+                    plan.hostname,
+                    plan.admin_user
+                );
+                let report = oxidation_pure::install::run_install(&plan, progress)?;
+                println!(
+                    "OXIDATION_PURE_INSTALL_OK disk={} hostname={} slot=a admin_user={} \
+                     admin_keys={} host_key=firstboot console=password var=ext4",
+                    report.target.display(),
+                    report.hostname,
+                    report.admin_user,
+                    report.admin_keys
+                );
+                Ok(report)
+            })?;
+            match outcome {
+                HubOutcome::InstalledReboot(_) => {
+                    io.say(
+                        "\nRebooting into the installed system. Remove the\n\
+                         install media if you have not already.\n",
+                    );
+                    rustix::fs::sync();
+                    match rustix::system::reboot(rustix::system::RebootCommand::Restart) {
+                        Ok(()) => loop {
+                            std::thread::sleep(Duration::from_secs(3600));
+                        },
+                        Err(error) => Err(WizardError::Io(format!(
+                            "install finished but reboot failed: {error}; \
+                             remove the install media and reboot manually"
+                        ))),
+                    }
+                }
+                HubOutcome::InstalledContinueLive(_) | HubOutcome::BackToLive => {
+                    run_wizard_live_only(io, default_admin, "oxidation", wizard_timeout)
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     let args = parse_args();
     let config = FirstbootConfig {
@@ -1113,6 +1199,7 @@ fn main() {
     // reported as a seed failure.
     let wizard_ran = Arc::new(AtomicBool::new(false));
     let wizard_ran_flag = Arc::clone(&wizard_ran);
+    let install_first = args.install_first;
     let mut wizard = move || -> Result<seed::SeedConfig, String> {
         wizard_ran_flag.store(true, Ordering::Relaxed);
         let mut io = ConsoleIo::open(&wizard_consoles, wizard_timeout)
@@ -1128,7 +1215,7 @@ fn main() {
                         .join(",")
                 )
             })?;
-        let config = run_wizard(&mut io, &default_admin, "oxidation", wizard_timeout)
+        let config = run_setup(&mut io, &default_admin, wizard_timeout, install_first)
             .map_err(|e| e.to_string())?;
         // Confirmed with YES: record what was asked for (names
         // and credential kind only) so main can report the

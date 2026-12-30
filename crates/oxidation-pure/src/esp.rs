@@ -359,6 +359,62 @@ pub fn write_esp_file<S: Read + Write + Seek>(
     fs.unmount()
 }
 
+/// Streaming [`write_esp_file`]: copy `len` bytes from `source`
+/// without holding the file in memory. The slot initramfs the
+/// live installer generates can exceed 100 MiB; loading it
+/// whole just to write it to the ESP would waste live RAM.
+/// A source that yields fewer or more bytes than `len` is an
+/// error, never a silently truncated ESP file.
+#[cfg(feature = "esp")]
+pub fn write_esp_file_from<S: Read + Write + Seek>(
+    mut region: RegionFile<S>,
+    path: &str,
+    source: &mut dyn Read,
+    len: u64,
+) -> io::Result<()> {
+    if len > region.region_len() {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "file larger than ESP region",
+        ));
+    }
+    prevalidate_region(&mut region)?;
+    let fs = fatfs::FileSystem::new(region, fatfs::FsOptions::new())?;
+    let root = fs.root_dir();
+    let mut dir_path = String::new();
+    if let Some((parent, _)) = path.rsplit_once('/') {
+        for component in parent.split('/') {
+            if !dir_path.is_empty() {
+                dir_path.push('/');
+            }
+            dir_path.push_str(component);
+            let _ = root.create_dir(&dir_path);
+        }
+    }
+    let mut file = root.create_file(path)?;
+    file.truncate()?;
+    let copied = io::copy(&mut source.take(len), &mut file)?;
+    if copied != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "ESP source ended before its stated length",
+        ));
+    }
+    // One extra byte would mean the stated length lied; the
+    // ESP copy must be the whole source or nothing.
+    let mut extra = [0u8; 1];
+    if source.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ESP source is longer than its stated length",
+        ));
+    }
+    file.flush()?;
+    drop(file);
+    drop(root);
+    fs.unmount()
+}
+
 /// Read a file from the ESP. The result is capped at the region
 /// length: a hostile directory entry / cyclic cluster chain must
 /// not turn `slot.conf` into an unbounded allocation or read loop

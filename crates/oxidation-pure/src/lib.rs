@@ -20,6 +20,10 @@
 //!   applied-once marker, static network config on var.
 //! - [`wizard`]: local-console first-boot wizard state machine
 //!   (timeout/abort leaves the machine fail-closed).
+//! - [`install`]: install core (GPT/ESP/ext4, image file or
+//!   whole block device, live-root staging with payload strip).
+//! - [`installer_hub`]: Anaconda-style hub-and-spoke installer
+//!   TUI offered on live media.
 //!
 //! Remaining documented C gaps on this path: `mke2fs -d` populates ext4
 //! root partitions rootlessly (no mature pure-Rust ext4 formatter yet),
@@ -33,6 +37,8 @@ pub mod cpio;
 pub mod esp;
 pub mod firstboot;
 pub mod gpt;
+pub mod install;
+pub mod installer_hub;
 pub mod manifest;
 pub mod seed;
 pub mod slot;
