@@ -1158,6 +1158,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidation-net-tools"
+version = "2.4.0-alpha"
+dependencies = [
+ "nix 0.31.4",
+ "oxidation-net",
+ "signal-hook",
+]
+
+[[package]]
 name = "oxidation-pure"
 version = "0.1.0"
 dependencies = [

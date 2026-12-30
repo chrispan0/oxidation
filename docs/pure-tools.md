@@ -271,6 +271,53 @@ Six layers, all recorded, none overstated:
    tools dir without them records skips). `tests/pure-tools-conformance-check.sh` covers the
    accounting (deleted/duplicated case, skip without reason).
 
+## clear, ping, nslookup: oxidation-net-tools (in-tree)
+
+The five families above are upstream Rust tools. `clear`,
+`ping` and `nslookup` are not: clear is ncurses, ping is
+iputils and nslookup is BIND, none of which Pure carries, and
+the 2026-12-29 VM test of the signed alpha found a login shell
+with no way to clear the screen, test reachability or query
+DNS. They are implemented in-tree as one multicall binary,
+`crates/oxidation-net-tools` (argv0 symlinks `clear`, `ping`,
+`nslookup`, the oxctl getenforce pattern), zero `unsafe` under
+the workspace deny. Both rootfs builders fail closed without
+it; budget 1,000,000 B installed/stripped
+(`OX_PURE_NET_TOOLS_BUDGET_BYTES`), measured 664,344 B
+2026-12-29 (rust:alpine, workspace release profile).
+
+- **clear** writes the ANSI sequences directly — the guest
+  ships no terminfo database. Bytes measured against
+  util-linux clear (Ubuntu 24.04): xterm family
+  `ESC[H ESC[2J ESC[3J`, linux console `ESC[H ESC[J ESC[3J`,
+  vt100 `ESC[H ESC[J`; `-x` drops the scrollback sequence.
+  `TERM` unset, `dumb` and unknown types exit 1 the way
+  util-linux does. Terminals outside the ANSI/VT family are
+  refused by name rather than sprayed with escapes.
+- **ping** uses the kernel's unprivileged ICMP datagram
+  (ping) socket, never a raw socket: no setuid binary, no
+  file capabilities. The kernel allows that socket only to
+  groups in `net.ipv4.ping_group_range` (default `1 0`,
+  nobody), so PID 1 writes the admin group there at boot
+  (`crates/oxidation-init/src/pure.rs`); the SELinux policy
+  already grants `admin_t` the `icmp_socket` class. Surface:
+  `-c`, `-i`, `-W`, `-s`, `-4`, `-6`, `-q`, iputils output
+  shape including `ttl=` from ancillary data and the Ctrl-C
+  summary. Names resolve via `/etc/hosts` then the in-tree
+  DNS stub resolver. Named divergences: reply lines print
+  the address, not a reverse name; ICMP error messages
+  (destination unreachable) are not read from the error
+  queue, so an unreachable host shows as packet loss.
+- **nslookup** queries DNS directly through the same in-tree
+  stub resolver DHCP handling uses (`oxidation_net::dns`):
+  CNAME following, TCP fallback on truncation, search domains
+  from `/etc/resolv.conf`; `/etc/hosts` is never consulted.
+  Default A+AAAA, an IP literal queries PTR, `-type=` covers
+  A/AAAA/CNAME/NS/MX/TXT/SOA/PTR/SRV, optional server argument
+  as an IP literal (`ip#port` accepted). Named divergences:
+  no interactive mode, and failures exit 1 where BIND often
+  exits 0, so scripts see a failed lookup.
+
 ## Known alpha gaps (named, not hidden)
 
 - **tar is a subset; member selection and GNU compatibility

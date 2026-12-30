@@ -135,6 +135,28 @@ if [ -f "$out/usr/bin/oxctl" ]; then
   ln -s oxctl "$out/usr/bin/getenforce"
   ln -s oxctl "$out/usr/bin/sestatus"
 fi
+# Operator tools clear/ping/nslookup: argv0 symlinks to the
+# in-tree oxidation-net-tools multicall (installed by the
+# oxidation-* glob above; docs/pure-tools.md). Fail closed when
+# absent, like oxidation-wpa: the Dec 29 VM test found a login
+# shell with no clear/ping/nslookup at all, and that gap must
+# not silently recur. Same rule in pure-build-vm.sh.
+if [ -f "$out/usr/bin/oxidation-net-tools" ]; then
+  net_tools_size=$(stat -c%s "$out/usr/bin/oxidation-net-tools")
+  net_tools_budget=${OX_PURE_NET_TOOLS_BUDGET_BYTES:-1000000}
+  echo "oxidation-net-tools installed size: $net_tools_size bytes (budget $net_tools_budget)"
+  if [ "$net_tools_size" -gt "$net_tools_budget" ]; then
+    echo "ERROR: oxidation-net-tools $net_tools_size bytes exceeds budget $net_tools_budget" >&2
+    fail=1
+  fi
+  for tool in clear ping nslookup; do
+    ln -s oxidation-net-tools "$out/usr/bin/$tool"
+  done
+else
+  echo "ERROR: oxidation-net-tools missing from $oxidation_bin" >&2
+  echo "Build it with: cargo build -p oxidation-net-tools" >&2
+  fail=1
+fi
 # PID 1 entry point: Track A owns boot; this is the handoff symlink.
 ln -s ../usr/bin/oxidation-init "$out/sbin/init"
 # The getty input deadlines are fixed in shipped builds; the

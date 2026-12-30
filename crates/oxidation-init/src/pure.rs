@@ -3095,6 +3095,25 @@ pub fn run_pure() -> io::Result<()> {
         }
     }
 
+    // Unprivileged ping for the admin group only: the shipped
+    // `ping` (oxidation-net-tools) uses the kernel ICMP datagram
+    // socket, which the kernel allows only to groups in
+    // net.ipv4.ping_group_range (default "1 0", nobody). No
+    // setuid binary and no file capabilities anywhere; the
+    // SELinux policy already grants admin_t icmp_socket. Other
+    // groups (service accounts, container holders in their own
+    // netns) get nothing from this.
+    match fs::write(
+        "/proc/sys/net/ipv4/ping_group_range",
+        format!("{} {}\n", config.admin_gid, config.admin_gid),
+    ) {
+        Ok(()) => log(&format!(
+            "ping_group_range={} {} (admin group may ping unprivileged)",
+            config.admin_gid, config.admin_gid
+        )),
+        Err(error) => log(&format!("ping_group_range failed: {error}")),
+    }
+
     // Shutdown request channel: the authenticated admin (console
     // or SSH; admin is the operator) writes /run/oxidation/shutdown
     // and PID 1 polls it, because a non-root shell can neither

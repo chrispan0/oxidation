@@ -1,0 +1,28 @@
+[package]
+name = "oxidation-net-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Oxidation Pure operator tools: clear, ping, nslookup (zero unsafe)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "oxidation-net-tools"
+path = "src/main.rs"
+
+[dependencies]
+# The in-tree DNS stub resolver (DHCP/DNS/link stack): nslookup and
+# ping name resolution reuse it instead of a second resolver.
+oxidation-net = { path = "../oxidation-net" }
+# Same exact pin as oxidation-net (plus "uio", which gates nix
+# recvmsg/ancillary data and adds no dependency): safe wrappers
+# for the ICMP
+# datagram (ping) socket std cannot open. Contains unsafe
+# internally (every syscall layer does) — Oxidation code itself is
+# zero-unsafe. Pinned exactly, bump deliberately like russh.
+nix = { version = "=0.31.4", default-features = false, features = ["net", "socket", "uio"] }
+# Same version oxidation-init uses: ping prints its summary on
+# Ctrl-C like iputils instead of dying silently.
+signal-hook = "0.4.6"

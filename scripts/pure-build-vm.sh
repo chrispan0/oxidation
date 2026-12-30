@@ -165,7 +165,7 @@ TARGET=x86_64-unknown-linux-musl
 PACKAGES="-p oxidation-init -p oxidation-web -p oxidation-agent \
   -p oxidation-ssh -p oxidation-pure -p oxidation-guard \
   -p oxidation-net -p oxctl -p oxpkg -p oxidation-contain -p oxidation-wpa \
-  -p oxidation-backup"
+  -p oxidation-backup -p oxidation-net-tools"
 if [ -n "${OX_PURE_BIN_DIR:-}" ]; then
   BIN=$OX_PURE_BIN_DIR
   echo "using prebuilt binaries from $BIN (static check below)"
@@ -207,7 +207,7 @@ fi
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
   oxidation-netd oxctl oxpkg oxidation-contain-pull oxidation-wpa oxidation-backup \
-  oxidation-abupdate oxidation-pure-install newuidmap newgidmap; do
+  oxidation-abupdate oxidation-pure-install newuidmap newgidmap oxidation-net-tools; do
   [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
   desc=$(file -b "$BIN/$bin")
   case "$desc" in
@@ -411,6 +411,21 @@ install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
 # libselinux and no extra binary. Same in pure-build-rootfs.sh.
 ln -s oxctl "$ROOTFS/bin/getenforce"
 ln -s oxctl "$ROOTFS/bin/sestatus"
+# Operator tools clear/ping/nslookup: argv0 symlinks to the
+# in-tree oxidation-net-tools multicall (docs/pure-tools.md).
+# Required-binary lists below fail closed when it is missing;
+# the Dec 29 VM test found a login shell with none of the
+# three. Same rule/budget as pure-build-rootfs.sh.
+install -s -m 0755 "$BIN/oxidation-net-tools" "$ROOTFS/bin/oxidation-net-tools"
+net_tools_size=$(stat -c%s "$ROOTFS/bin/oxidation-net-tools")
+echo "oxidation-net-tools: $net_tools_size bytes installed, stripped (budget ${OX_PURE_NET_TOOLS_BUDGET_BYTES:-1000000})"
+if [ "$net_tools_size" -gt "${OX_PURE_NET_TOOLS_BUDGET_BYTES:-1000000}" ]; then
+  echo "FAIL: oxidation-net-tools $net_tools_size bytes exceeds budget ${OX_PURE_NET_TOOLS_BUDGET_BYTES:-1000000}" >&2
+  exit 1
+fi
+for tool in clear ping nslookup; do
+  ln -s oxidation-net-tools "$ROOTFS/bin/$tool"
+done
 # A/B update/rollback (docs/pure-boot-update.md): oxctl update/
 # rollback on Pure point at this tool, and pure-build-rootfs.sh
 # ships it via its oxidation-* glob (/usr/bin, stripped, 0755);
@@ -525,7 +540,7 @@ done
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
   oxidation-netd oxctl oxpkg oxidation-contain-pull oxidation-wpa oxidation-backup \
-  oxidation-abupdate oxidation-pure-install newuidmap newgidmap; do
+  oxidation-abupdate oxidation-pure-install newuidmap newgidmap oxidation-net-tools; do
   [ -x "$ROOTFS/bin/$bin" ] || {
     echo "FAIL: $bin is required but not installed in the rootfs" >&2
     exit 1
