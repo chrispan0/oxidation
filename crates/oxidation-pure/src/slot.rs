@@ -84,6 +84,14 @@ impl Slot {
             Slot::B => 3,
         }
     }
+    /// ext4 volume label PID 1 requires on this slot's root
+    /// partition before it will mount it.
+    pub fn root_label(self) -> &'static str {
+        match self {
+            Slot::A => "root-a",
+            Slot::B => "root-b",
+        }
+    }
 }
 
 impl fmt::Display for Slot {
@@ -215,6 +223,119 @@ impl SlotState {
             tries: 0,
         }
     }
+}
+
+/// Byte offset of the ext4 superblock in a filesystem image.
+pub const EXT4_SUPERBLOCK_OFFSET: usize = 1024;
+/// Byte offset of the 16-byte volume label in an ext4 image
+/// (superblock + 0x78) — the same field PID 1 reads.
+pub const EXT4_LABEL_OFFSET: usize = EXT4_SUPERBLOCK_OFFSET + 0x78;
+/// Length of the ext4 volume label field.
+pub const EXT4_LABEL_LEN: usize = 16;
+const EXT4_MAGIC_OFFSET: usize = EXT4_SUPERBLOCK_OFFSET + 0x38;
+const EXT4_MAGIC: [u8; 2] = [0x53, 0xef];
+const EXT4_RO_COMPAT_OFFSET: usize = EXT4_SUPERBLOCK_OFFSET + 0x64;
+const EXT4_FEATURE_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+pub const EXT4_CHECKSUM_OFFSET: usize = EXT4_SUPERBLOCK_OFFSET + 0x3fc;
+
+/// CRC-32C (Castagnoli) as ext4 stores it: reflected polynomial,
+/// seed `0xffff_ffff`, no final inversion. Bitwise on purpose:
+/// the only input is one 1020-byte superblock prefix, so a table
+/// would buy nothing.
+fn ext4_crc32c(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82f6_3b78 & 0_u32.wrapping_sub(crc & 1));
+        }
+    }
+    crc
+}
+
+fn ext4_metadata_csum(image: &[u8]) -> bool {
+    let raw: [u8; 4] = image[EXT4_RO_COMPAT_OFFSET..EXT4_RO_COMPAT_OFFSET + 4]
+        .try_into()
+        .unwrap_or([0; 4]);
+    u32::from_le_bytes(raw) & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM != 0
+}
+
+/// Validate that `image` starts with an ext4 filesystem whose
+/// volume label field is sane, returning the current label.
+///
+/// Fails closed in plain English: a bundle `rootfs.img` that is
+/// not ext4, is truncated, carries a garbage label, or (when
+/// `metadata_csum` is on) has a superblock checksum that does
+/// not match its contents must never be written to a slot root
+/// partition, because PID 1 would refuse to boot it anyway.
+pub fn ext4_volume_label(image: &[u8]) -> Result<String, String> {
+    if image.len() < EXT4_SUPERBLOCK_OFFSET + 1024 {
+        return Err(format!(
+            "rootfs image is {} bytes, too small to hold an ext4 \
+             superblock; refusing to write it to a slot root partition",
+            image.len()
+        ));
+    }
+    if image[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2] != EXT4_MAGIC {
+        return Err("rootfs image is not an ext4 filesystem (superblock magic \
+             missing); refusing to write it to a slot root partition"
+            .to_string());
+    }
+    let field = &image[EXT4_LABEL_OFFSET..EXT4_LABEL_OFFSET + EXT4_LABEL_LEN];
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if field[..end].iter().any(|b| !(0x20..0x7f).contains(b))
+        || field[end..].iter().any(|&b| b != 0)
+    {
+        return Err("rootfs image ext4 volume label field is not printable \
+             text padded with zeroes; refusing to write it to a slot \
+             root partition"
+            .to_string());
+    }
+    if ext4_metadata_csum(image) {
+        let stored = u32::from_le_bytes(
+            image[EXT4_CHECKSUM_OFFSET..EXT4_CHECKSUM_OFFSET + 4]
+                .try_into()
+                .unwrap_or([0; 4]),
+        );
+        let computed = ext4_crc32c(&image[EXT4_SUPERBLOCK_OFFSET..EXT4_CHECKSUM_OFFSET]);
+        if stored != computed {
+            return Err("rootfs image ext4 superblock checksum does not match \
+                 its contents; refusing to write a corrupt filesystem \
+                 to a slot root partition"
+                .to_string());
+        }
+    }
+    Ok(String::from_utf8_lossy(&field[..end]).into_owned())
+}
+
+/// The 16-byte label field for `slot`, zero-padded.
+pub fn ext4_label_field(slot: Slot) -> [u8; EXT4_LABEL_LEN] {
+    let mut field = [0_u8; EXT4_LABEL_LEN];
+    field[..slot.root_label().len()].copy_from_slice(slot.root_label().as_bytes());
+    field
+}
+
+/// Rewrite an ext4 image's volume label in place to `slot`'s root
+/// label, returning the previous label.
+///
+/// One signed update bundle must serve both slots: the bundle
+/// image is built once (labelled for whichever slot the builder
+/// chose), so `apply` relabels it for the target slot instead of
+/// forcing per-slot bundles. When `metadata_csum` is on, the
+/// superblock checksum is recomputed over the relabelled
+/// superblock, exactly as `e2label` does, so the kernel and
+/// fsck still accept it. Validation runs first and fails closed
+/// (see [`ext4_volume_label`]); on error the image is untouched.
+pub fn relabel_ext4_image(image: &mut [u8], slot: Slot) -> Result<String, String> {
+    let previous = ext4_volume_label(image)?;
+    image[EXT4_LABEL_OFFSET..EXT4_LABEL_OFFSET + EXT4_LABEL_LEN]
+        .copy_from_slice(&ext4_label_field(slot));
+    if ext4_metadata_csum(image) {
+        let checksum = ext4_crc32c(&image[EXT4_SUPERBLOCK_OFFSET..EXT4_CHECKSUM_OFFSET]);
+        image[EXT4_CHECKSUM_OFFSET..EXT4_CHECKSUM_OFFSET + 4]
+            .copy_from_slice(&checksum.to_le_bytes());
+    }
+    Ok(previous)
 }
 
 #[cfg(test)]
@@ -428,5 +549,80 @@ mod tests {
         assert_eq!(boot, Slot::B);
         assert_eq!(next, state);
         assert_eq!(state.rollback().tries, 0);
+    }
+
+    /// Synthetic ext4 image: zeroed superblock with magic, the
+    /// given label, and (optionally) metadata_csum + a correct
+    /// superblock checksum.
+    fn synthetic_ext4(label: &str, metadata_csum: bool) -> Vec<u8> {
+        let mut image = vec![0_u8; EXT4_SUPERBLOCK_OFFSET + 1024];
+        image[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2].copy_from_slice(&EXT4_MAGIC);
+        image[EXT4_LABEL_OFFSET..EXT4_LABEL_OFFSET + label.len()].copy_from_slice(label.as_bytes());
+        if metadata_csum {
+            image[EXT4_RO_COMPAT_OFFSET..EXT4_RO_COMPAT_OFFSET + 4]
+                .copy_from_slice(&EXT4_FEATURE_RO_COMPAT_METADATA_CSUM.to_le_bytes());
+            let checksum = ext4_crc32c(&image[EXT4_SUPERBLOCK_OFFSET..EXT4_CHECKSUM_OFFSET]);
+            image[EXT4_CHECKSUM_OFFSET..EXT4_CHECKSUM_OFFSET + 4]
+                .copy_from_slice(&checksum.to_le_bytes());
+        }
+        image
+    }
+
+    #[test]
+    fn relabel_ext4_image_serves_both_slots_from_one_bundle() {
+        // The alternating-update regression: one bundle image
+        // labelled root-b must land in slot A as root-a, and the
+        // same image applied back to slot B as root-b again.
+        for csum in [false, true] {
+            let mut image = synthetic_ext4("root-b", csum);
+            assert_eq!(relabel_ext4_image(&mut image, Slot::A).unwrap(), "root-b");
+            assert_eq!(ext4_volume_label(&image).unwrap(), "root-a");
+            assert_eq!(relabel_ext4_image(&mut image, Slot::B).unwrap(), "root-a");
+            assert_eq!(ext4_volume_label(&image).unwrap(), "root-b");
+            // Same-slot relabel is a no-op that still validates.
+            assert_eq!(relabel_ext4_image(&mut image, Slot::B).unwrap(), "root-b");
+            assert_eq!(ext4_volume_label(&image).unwrap(), "root-b");
+        }
+    }
+
+    #[test]
+    fn relabel_ext4_image_refuses_non_ext4_and_corruption() {
+        // Truncated image.
+        let mut short = vec![0_u8; 512];
+        assert!(relabel_ext4_image(&mut short, Slot::A).is_err());
+        // No ext4 magic.
+        let mut not_ext4 = vec![0_u8; EXT4_SUPERBLOCK_OFFSET + 1024];
+        let before = not_ext4.clone();
+        assert!(relabel_ext4_image(&mut not_ext4, Slot::A).is_err());
+        assert_eq!(not_ext4, before, "refusal must not touch the image");
+        // Garbage (non-printable) label field.
+        let mut garbage = synthetic_ext4("root-b", false);
+        garbage[EXT4_LABEL_OFFSET + 3] = 0xff;
+        assert!(relabel_ext4_image(&mut garbage, Slot::A).is_err());
+        // Non-zero bytes after the label's NUL padding.
+        let mut padded = synthetic_ext4("root-b", false);
+        padded[EXT4_LABEL_OFFSET + 10] = b'x';
+        assert!(relabel_ext4_image(&mut padded, Slot::A).is_err());
+        // metadata_csum on but checksum does not match contents.
+        let mut corrupt = synthetic_ext4("root-b", true);
+        corrupt[EXT4_SUPERBLOCK_OFFSET + 0x10] ^= 0xff;
+        let before = corrupt.clone();
+        assert!(relabel_ext4_image(&mut corrupt, Slot::A).is_err());
+        assert_eq!(corrupt, before, "refusal must not touch the image");
+    }
+
+    #[test]
+    fn relabel_ext4_image_updates_superblock_checksum() {
+        // After relabelling a metadata_csum image, the stored
+        // checksum must match the new contents (e2label parity),
+        // which ext4_volume_label re-verifies on every read.
+        let mut image = synthetic_ext4("root-b", true);
+        let old_checksum = image[EXT4_CHECKSUM_OFFSET..EXT4_CHECKSUM_OFFSET + 4].to_vec();
+        relabel_ext4_image(&mut image, Slot::A).unwrap();
+        assert_ne!(
+            image[EXT4_CHECKSUM_OFFSET..EXT4_CHECKSUM_OFFSET + 4],
+            old_checksum[..]
+        );
+        assert_eq!(ext4_volume_label(&image).unwrap(), "root-a");
     }
 }

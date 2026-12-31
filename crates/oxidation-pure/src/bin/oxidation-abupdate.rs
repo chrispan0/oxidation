@@ -21,9 +21,12 @@ use oxidation_pure::esp::{open_esp_region, read_esp_file_capped, write_esp_file}
 use oxidation_pure::manifest::{
     build_manifest, signing_key_from_hex, verifying_key_from_hex, Manifest,
 };
-use oxidation_pure::slot::{SlotState, SLOT_CONF_LEN};
+use oxidation_pure::slot::{
+    ext4_label_field, ext4_volume_label, SlotState, EXT4_CHECKSUM_OFFSET, EXT4_LABEL_LEN,
+    EXT4_LABEL_OFFSET, SLOT_CONF_LEN,
+};
 use oxidation_pure::{hex_encode, sha256_hex};
-use std::io::{Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 const ESP_OFFSET: u64 = 1024 * 1024; // GPT first usable at 1 MiB
@@ -163,6 +166,11 @@ fn apply(args: &[String]) -> Result<(), String> {
     for file in &manifest.files {
         let bytes = std::fs::read(bundle.join(&file.name)).map_err(|e| e.to_string())?;
         manifest.check_payload(&file.name, &bytes)?;
+        if file.name == "rootfs.img" {
+            // Fail closed before touching the disk: the slot root
+            // must be ext4 PID 1 will accept (see slot::ext4_volume_label).
+            ext4_volume_label(&bytes)?;
+        }
         payloads.push((file.name.clone(), bytes));
     }
     println!(
@@ -193,6 +201,7 @@ fn apply(args: &[String]) -> Result<(), String> {
                     })
                     .ok_or("--esp-mib/--root-mib too large")?;
                 let mut file = std::fs::OpenOptions::new()
+                    .read(true)
                     .write(true)
                     .open(&disk)
                     .map_err(|e| e.to_string())?;
@@ -208,8 +217,41 @@ fn apply(args: &[String]) -> Result<(), String> {
                         file.write_all(chunk).map_err(|e| e.to_string())?;
                     }
                 }
+                // One bundle serves both slots: the image was
+                // labelled once at build time, but PID 1 requires
+                // the target slot's label (root-a/root-b) and fails
+                // closed otherwise. Rewrite the label in place on
+                // the partition (superblock + 0x78), recomputing
+                // the superblock checksum the same way, then fsync
+                // and read it back before flipping slot state.
+                let mut image = bytes[..2048].to_vec();
+                let previous = oxidation_pure::slot::relabel_ext4_image(&mut image, target)?;
+                for (offset, len) in [
+                    (EXT4_LABEL_OFFSET, EXT4_LABEL_LEN),
+                    (EXT4_CHECKSUM_OFFSET, 4),
+                ] {
+                    file.seek(SeekFrom::Start(root_offset + offset as u64))
+                        .map_err(|e| e.to_string())?;
+                    file.write_all(&image[offset..offset + len])
+                        .map_err(|e| e.to_string())?;
+                }
                 file.sync_all().map_err(|e| e.to_string())?;
-                println!("wrote rootfs.img to slot {target} root partition");
+                let mut readback = [0_u8; EXT4_LABEL_LEN];
+                file.seek(SeekFrom::Start(root_offset + EXT4_LABEL_OFFSET as u64))
+                    .map_err(|e| e.to_string())?;
+                file.read_exact(&mut readback).map_err(|e| e.to_string())?;
+                if readback != ext4_label_field(target) {
+                    return Err(format!(
+                        "rootfs label readback after relabel is not {} \
+                         for slot {target}; slot state left unchanged",
+                        target.root_label()
+                    ));
+                }
+                println!(
+                    "wrote rootfs.img to slot {target} root partition \
+                     (ext4 label {previous} -> {})",
+                    target.root_label()
+                );
             }
             other => return Err(format!("unknown payload {other} in bundle")),
         }
