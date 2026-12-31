@@ -1360,14 +1360,14 @@ fn pure_slot_line(slot: PureSlot) -> String {
 /// never reads "no slots listed" as success.
 fn pure_update_message(verb: &str, slot: PureSlot) -> (String, u8) {
     let current = pure_slot_line(slot);
-    let abupdate = "apply a signed A/B bundle with `oxidation-abupdate apply` if that tool is installed on this image (`command -v oxidation-abupdate`), otherwise boot the newer Pure installer image";
+    let abupdate = "in-guest apply/mark-good/rollback are not yet available to the admin account (the admin cannot write the disk and has no sudo/root shell), so today a signed A/B bundle is applied host-side against the disk image or from installer/rescue media with `oxidation-abupdate apply`, or by booting the newer Pure installer image; an init-owned staging path is the planned design for in-guest updates";
     match verb {
         "update-check" => (
             format!("oxctl update-check: this is Oxidation Pure, so there is no bootc update to check - Pure updates are signed A/B slot bundles, and bootc/dnf/rpm are not part of Pure. Nothing was checked or changed.\n{current}. Next step: `oxctl doctor` for slot and health; to move to a newer release, {abupdate}."),
             1,
         ),
         "update --apply" => (
-            format!("oxctl update --apply: refused on Oxidation Pure - there is no bootc deployment to stage, and re-running with sudo does not change that (the Pure admin has no sudo/root shell). Nothing was staged or changed.\n{current}. Next step: {abupdate}; the new slot boots on your next reboot and a slot that fails its health checks rolls back automatically."),
+            format!("oxctl update --apply: refused on Oxidation Pure - there is no bootc deployment to stage, and re-running with sudo does not change that (the Pure admin has no sudo/root shell). Nothing was staged or changed.\n{current}. Next step: {abupdate}. Once a bundle is staged that way, the new slot boots on the next reboot and a slot that fails its health checks rolls back automatically."),
             1,
         ),
         "rollback-list" => match slot {
@@ -1384,7 +1384,7 @@ fn pure_update_message(verb: &str, slot: PureSlot) -> (String, u8) {
             ),
         },
         _ => (
-            format!("oxctl rollback --apply: refused on Oxidation Pure - there is no bootc deployment to roll back, and nothing was changed. Do not hand-edit slot.conf.\n{current}. Next step: a new slot that fails its health checks already rolls back automatically (bootloader try-count); to roll back manually use `oxidation-abupdate rollback --disk <disk>` if that tool is installed (`command -v oxidation-abupdate`) and you are certain of the disk device: it drops a pending slot, or if the update was already promoted it stages the previous slot for the next boot with a fresh try budget (and refuses if that slot was never populated). Then reboot, and run `oxidation-abupdate mark-good --disk <disk>` once the previous slot is healthy. `oxctl doctor` shows slot and health first."),
+            format!("oxctl rollback --apply: refused on Oxidation Pure - there is no bootc deployment to roll back, and nothing was changed. Do not hand-edit slot.conf.\n{current}. Next step: a new slot that fails its health checks already rolls back automatically (bootloader try-count). Manual rollback is not yet available to the admin account in-guest (the admin cannot write the disk and has no sudo/root shell): today `oxidation-abupdate rollback --disk <disk>` and `oxidation-abupdate mark-good --disk <disk>` run host-side against the disk image or from installer/rescue media - rollback drops a pending slot, or if the update was already promoted it stages the previous slot for the next boot with a fresh try budget (and refuses if that slot was never populated), and mark-good promotes it once healthy. An init-owned staging path is the planned design for in-guest updates. `oxctl doctor` shows slot and health first."),
             1,
         ),
     }
@@ -2665,9 +2665,31 @@ mod tests {
         assert!(out.contains("oxidation-abupdate rollback"), "{out}");
         assert!(out.contains("previous slot"), "{out}");
         assert!(out.contains("mark-good"), "{out}");
+        // Honest privilege wording: manual rollback/mark-good are
+        // not an admin in-guest next step today.
+        assert!(
+            out.contains("not yet available to the admin account"),
+            "{out}"
+        );
+        assert!(out.contains("host-side"), "{out}");
+        assert!(out.contains("init-owned staging"), "{out}");
         let (out, _) = pure_update_message("update --apply", PureSlot::Known("b"));
         assert!(out.contains("Nothing was staged or changed"), "{out}");
         assert!(out.contains("oxidation-abupdate apply"), "{out}");
+        // Honest privilege wording: apply is not an admin
+        // in-guest next step today.
+        assert!(
+            out.contains("not yet available to the admin account"),
+            "{out}"
+        );
+        assert!(out.contains("host-side"), "{out}");
+        assert!(out.contains("installer/rescue"), "{out}");
+        assert!(out.contains("init-owned staging"), "{out}");
+        let (out, _) = pure_update_message("update-check", PureSlot::Known("b"));
+        assert!(
+            out.contains("not yet available to the admin account"),
+            "{out}"
+        );
         let (out, code) = pure_update_message("rollback-list", PureSlot::Known("b"));
         assert_eq!(code, 0);
         assert!(out.contains("other slot: a"), "{out}");

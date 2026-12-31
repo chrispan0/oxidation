@@ -113,10 +113,13 @@ update proof's rollback legs).
 `oxidation-abupdate` ships in the Pure image at
 `/bin/oxidation-abupdate` (0755): both `scripts/pure-build-vm.sh`
 and `scripts/pure-build-rootfs.sh` install it and fail the build
-if it is missing, so `oxctl update` / `oxctl rollback` can name
-it as the next step. (Oxctl still checks the tool is present
-before naming it, so an older image without it gets the
-installer-image next step instead of a dead end.)
+if it is missing. In-guest apply/mark-good/rollback are not yet
+available to the admin account, though: the admin cannot write
+the disk and has no sudo/root shell, so today those verbs run
+host-side against the disk image or from installer/rescue media.
+An init-owned staging path is the planned design for in-guest
+updates; until it lands, `oxctl update` / `oxctl rollback` say
+exactly that instead of naming the tool as an admin next step.
 
 An update bundle is a directory: `manifest.txt` (canonical line
 format, ed25519 signature over every byte before the signature line)
@@ -132,16 +135,21 @@ pinned by SHA-256 and size. `oxidation-abupdate apply`:
 3. Flips `slot.conf` to `pending=<inactive> tries=3` last. This is
    the atomic commit point: crash before it, old slot boots; crash
    after it, bootloader try-count covers you.
-4. The new system health-checks itself and runs `mark-good`, which
-   promotes pending to active. No mark-good within the try budget
-   means automatic rollback (proven with a deliberately failing
-   slot).
+4. Once the new slot is healthy, `mark-good` promotes pending to
+   active. Today that runs host-side or from installer/rescue
+   media (see above); the planned init-owned staging path would
+   run it from the new system's own health checks. No mark-good
+   within the try budget means automatic rollback (proven with a
+   deliberately failing slot).
 
-`oxidation-abupdate rollback --disk <disk>` is the manual path: with
+`oxidation-abupdate rollback --disk <disk>` is the manual path
+(today host-side or from installer/rescue media, not yet
+available to the admin account in-guest): with
 a slot pending it drops the pending slot; with nothing pending (the
 update was already promoted) it stages the previous slot as pending
 with a fresh try budget, so the previous system boots next, is
-promoted back by `mark-good` once healthy, and falls back to the
+promoted back by `mark-good` once healthy (host-side today,
+per above), and falls back to the
 current slot if it cannot confirm health. It refuses, leaving slot
 state unchanged, when the previous slot holds no installed system
 (no ESP kernel/initrd, or a root partition not labelled for that

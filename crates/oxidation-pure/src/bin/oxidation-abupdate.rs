@@ -15,8 +15,12 @@
 //! hash first, write payloads into the *inactive* slot, fsync, and only
 //! then flip `slot.conf` to pending. A crash before the flip leaves the
 //! old slot booting; a crash after it is covered by the bootloader's
-//! try-count rollback. The running system calls `mark-good` once its
-//! health checks pass. `rollback` drops a pending slot; with nothing
+//! try-count rollback. Today apply/mark-good/rollback run host-side
+//! against a disk image or from installer/rescue media: they are not
+//! yet available to the admin account in-guest (no disk write, no
+//! sudo/root shell), and an init-owned staging path is the planned
+//! design, under which the running system would call `mark-good`
+//! once its health checks pass. `rollback` drops a pending slot; with nothing
 //! pending it stages the previous slot for the next boot with a fresh
 //! try budget (refusing if that slot holds no installed system), so a
 //! promoted update can still be undone and a bad previous slot falls

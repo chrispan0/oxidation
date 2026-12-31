@@ -132,8 +132,11 @@ On Oxidation Pure there is no bootc (and no dnf/rpm): updates are
 signed A/B slot bundles. `update-check`, `update --apply` and
 `rollback --apply` there explain that in plain English, name the
 current slot from PID 1's ready marker and the next step
-(`oxidation-abupdate apply`/`rollback` if installed on the image,
-otherwise the newer Pure installer image; a failed new slot rolls
+(in-guest apply/mark-good/rollback are not yet available to the
+admin account, so today `oxidation-abupdate apply`/`rollback` run
+host-side against the disk image or from installer/rescue media,
+or the newer Pure installer image is booted; an init-owned
+staging path is the planned design, and a failed new slot rolls
 back automatically by bootloader try-count), change nothing, and
 exit 1 so scripts do not read "not checked/not staged" as success.
 `rollback-list` on Pure lists the current and other slot and exits

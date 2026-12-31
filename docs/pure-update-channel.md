@@ -93,9 +93,13 @@ user's choice.**
   whenever they choose it. No forced auto-reboot, ever, on any
   channel. An opt-in reboot window may exist later, shipped
   disabled, exactly as on the appliance.
-- Opt out: `auto_update=false` in the update config stops staging;
-  manual `oxidation-abupdate apply` still works. A missing or
-  invalid config fails closed (no staging), never guesses.
+- Opt out: `auto_update=false` in the update config stops staging.
+  (In-guest apply/mark-good/rollback are not yet available to the
+  admin account at all: today `oxidation-abupdate apply` runs
+  host-side against the disk image or from installer/rescue
+  media, and an init-owned staging path is the planned design.)
+  A missing or invalid config fails closed (no staging), never
+  guesses.
 - An already-staged pending slot is never silently superseded by a
   newer bundle; the newer one waits until the pending slot is
   marked good or rolled back.
@@ -126,7 +130,10 @@ user's choice.**
   rejected, bad slot rollback, all on the integrated image rather
   than the staged proof harness.
 - Fetch transport (HTTPS/rustls) and the daily staging timer in
-  Pure init; today staging is a manual `oxidation-abupdate apply`.
+  Pure init (the init-owned staging path); today there is no
+  in-guest staging for the admin account, and
+  `oxidation-abupdate apply` runs host-side against the disk
+  image or from installer/rescue media.
 - Initrd integrity under Secure Boot (signed UKI vs bootloader
   manifest verification) — decision in pure-boot-update.md.
 - Chris's signing ceremony for alpha; until then keyless only.
