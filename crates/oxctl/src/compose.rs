@@ -488,27 +488,38 @@ fn on_path(name: &str) -> bool {
 }
 
 fn sub_id_range(file: &str, uid: u32) -> Option<(u32, u32)> {
-    // USER is not guaranteed (SSH exec, service context); fall
-    // back to the passwd name for this uid.
-    let user = std::env::var("USER")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .or_else(|| {
-            fs::read_to_string("/etc/passwd").ok().and_then(|passwd| {
-                passwd.lines().find_map(|line| {
-                    let mut parts = line.split(':');
-                    let name = parts.next()?;
-                    let _passwd = parts.next()?;
-                    let entry_uid: u32 = parts.next()?.parse().ok()?;
-                    (entry_uid == uid).then(|| name.to_string())
-                })
-            })
-        })
-        .unwrap_or_default();
+    // Match every name this uid answers to, not just $USER: on
+    // Pure the SSH login name (USER=admin, the provisioned
+    // admin account) differs from the passwd name for uid 1000
+    // (oxidation), and /etc/subuid+/etc/subgid are keyed by the
+    // passwd name, so preferring $USER found no range in an
+    // SSH session and holder mapping fell back to single-ID
+    // even with setuid helpers present (measured 2026-12-31).
+    // USER is also not guaranteed (SSH exec, service context).
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(user) = std::env::var("USER") {
+        if !user.is_empty() {
+            names.push(user);
+        }
+    }
+    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let mut parts = line.split(':');
+            let Some(name) = parts.next() else { continue };
+            let _passwd = parts.next();
+            let Some(entry_uid) = parts.next().and_then(|u| u.parse::<u32>().ok()) else {
+                continue;
+            };
+            if entry_uid == uid && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.push(uid.to_string());
     let text = fs::read_to_string(file).ok()?;
     for line in text.lines() {
         let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() == 3 && (parts[0] == user || parts[0] == uid.to_string()) {
+        if parts.len() == 3 && names.iter().any(|n| n == parts[0]) {
             if let (Ok(start), Ok(count)) = (parts[1].parse(), parts[2].parse()) {
                 return Some((start, count));
             }

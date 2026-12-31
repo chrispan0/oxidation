@@ -540,8 +540,10 @@ fn copy_entry(src: &Path, dst: &Path, rel: &Path, live_root: bool) -> Result<(),
             }
         }
         // Mode and ownership after contents (a read-only dir
-        // must still be fillable while copying).
-        let _ = std::fs::set_permissions(dst, meta.permissions());
+        // must still be fillable while copying). Ownership
+        // first: a chown by a non-root builder (rootless
+        // container) clears setuid/setgid/sticky bits, so the
+        // mode is (re)applied after it.
         let _ = rustix::fs::chownat(
             rustix::fs::CWD,
             dst,
@@ -549,6 +551,7 @@ fn copy_entry(src: &Path, dst: &Path, rel: &Path, live_root: bool) -> Result<(),
             Some(rustix::fs::Gid::from_raw(meta.gid())),
             rustix::fs::AtFlags::empty(),
         );
+        let _ = std::fs::set_permissions(dst, meta.permissions());
         return Ok(());
     }
     if file_type.is_file() {
@@ -559,8 +562,12 @@ fn copy_entry(src: &Path, dst: &Path, rel: &Path, live_root: bool) -> Result<(),
                 dst.display()
             )
         })?;
-        // fs::copy carries permission bits (setuid included);
-        // ownership is best effort for the same reason as above.
+        // fs::copy carries permission bits (setuid included),
+        // but the ownership fix-up below can clear them again:
+        // a chown by a non-root builder (rootless container)
+        // strips setuid/setgid, which silently broke the
+        // setuid newuidmap/newgidmap helpers (compose up EPERM,
+        // measured 2026-12-31). Reapply the mode after chown.
         let _ = rustix::fs::chownat(
             rustix::fs::CWD,
             dst,
@@ -568,6 +575,7 @@ fn copy_entry(src: &Path, dst: &Path, rel: &Path, live_root: bool) -> Result<(),
             Some(rustix::fs::Gid::from_raw(meta.gid())),
             rustix::fs::AtFlags::empty(),
         );
+        let _ = std::fs::set_permissions(dst, meta.permissions());
         return Ok(());
     }
     // Sockets, fifos and device nodes in a live root are runtime

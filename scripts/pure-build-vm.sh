@@ -890,6 +890,12 @@ case "$SOURCE_DATE_EPOCH" in
 esac
 fakeroot sh -eu <<EOF
 chown -R 0:0 "$ROOTFS"
+# In a rootless container fakeroot passes the chown through to the
+# kernel, which clears setuid bits for a non-root owner; restore
+# the id-mapping helpers so compose keeps range mapping (measured
+# 2026-12-31: without this, installed guests get 0755 helpers and
+# oxctl compose up fails EPERM in youki).
+chmod 4755 "$ROOTFS/bin/newuidmap" "$ROOTFS/bin/newgidmap"
 cd "$ROOTFS"
 # Sorted file list + fixed mtimes + cpio --reproducible +
 # zstd single-threaded with no stored filename/timestamp: the

@@ -1146,8 +1146,16 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
         Some(path) => format!(r#"{{"type":"network","path":"{}"}}"#, json_escape(path)),
         None => r#"{"type":"network"}"#.to_string(),
     };
+    // The cgroup namespace is required, not cosmetic: the spec
+    // mounts cgroup2 at /sys/fs/cgroup, and mounting cgroup2
+    // inside a user namespace without a cgroup namespace of its
+    // own fails EPERM (measured 2026-12-31: rootless compose up
+    // in an installed Pure guest died in youki intermediate
+    // process EPERM with helpers 4755; same mount succeeds with
+    // CLONE_NEWCGROUP). Rootful masked this, as root may mount
+    // cgroup2 without one.
     let mut namespaces = format!(
-        r#"[{{"type":"pid"}},{network_ns},{{"type":"ipc"}},{{"type":"uts"}},{{"type":"mount"}}"#
+        r#"[{{"type":"pid"}},{network_ns},{{"type":"ipc"}},{{"type":"uts"}},{{"type":"mount"}},{{"type":"cgroup"}}"#
     );
     let mut mappings = String::new();
     if let Some(user_path) = &params.user_path {
@@ -1649,6 +1657,9 @@ services:
             ip6: None,
         })
         .unwrap();
+        // cgroup namespace present: without it the rootless
+        // cgroup2 mount at /sys/fs/cgroup fails EPERM in youki.
+        assert!(spec.contains(r#"{"type":"cgroup"}"#), "{spec}");
         // Round-trips; limits are numbers in linux.resources,
         // the shape youki writes to memory.max/cpu.max/pids.max.
         let parsed = crate::json::parse(spec.as_bytes()).unwrap();
