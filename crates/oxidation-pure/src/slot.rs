@@ -17,7 +17,12 @@
 //! Each boot of the pending slot decrements `tries` before chainloading.
 //! The running system confirms health (`mark_good`): `active=pending`,
 //! `pending=-`. If tries run out first, the bootloader rolls back to
-//! `active` and clears `pending`. No bootc, no systemd, no OSTree.
+//! `active` and clears `pending`. Manual rollback (`rollback`) drops
+//! a pending slot; with nothing pending (the update was already
+//! promoted) it stages the other slot as pending with a fresh try
+//! budget, so the previous system boots next and still falls back
+//! to `active` if it cannot confirm health. No bootc, no systemd,
+//! no OSTree.
 //!
 //! # Parse strictness
 //!
@@ -49,6 +54,10 @@ use std::fmt;
 
 /// Exact length of the canonical `slot.conf` form, in bytes.
 pub const SLOT_CONF_LEN: usize = 27;
+
+/// Try budget a manual rollback grants the previous slot: the
+/// same default an update apply stages (`--tries 3`).
+pub const ROLLBACK_TRIES: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -215,12 +224,31 @@ impl SlotState {
         }
     }
 
-    /// Operator-forced rollback: drop any pending slot.
+    /// Operator-forced rollback.
+    ///
+    /// With a slot pending (staged update not yet promoted), drop
+    /// it: the active slot keeps booting. With nothing pending
+    /// (the update was already promoted by `mark_good`), stage
+    /// the other slot as pending with a fresh try budget: it
+    /// boots next, `mark_good` promotes it back if healthy, and
+    /// if it cannot confirm health the bootloader falls back to
+    /// the current active slot exactly as for a failed update.
+    /// Whether the other slot actually holds an installed system
+    /// is not expressible in this state; the caller
+    /// (`oxidation-abupdate rollback`) checks the disk before
+    /// staging and refuses when there is nothing to roll back to.
     pub fn rollback(&self) -> SlotState {
-        SlotState {
-            active: self.active,
-            pending: None,
-            tries: 0,
+        match self.pending {
+            Some(_) => SlotState {
+                active: self.active,
+                pending: None,
+                tries: 0,
+            },
+            None => SlotState {
+                active: self.active,
+                pending: Some(self.active.other()),
+                tries: ROLLBACK_TRIES,
+            },
         }
     }
 }
@@ -425,6 +453,87 @@ mod tests {
     }
 
     #[test]
+    fn rollback_drops_pending_slot() {
+        // Staged but not promoted: rollback cancels the update and
+        // the active slot keeps booting.
+        let state = SlotState::default().stage_update(3).1;
+        assert_eq!(
+            state.rollback(),
+            SlotState {
+                active: Slot::A,
+                pending: None,
+                tries: 0,
+            }
+        );
+        // Same from the other direction, mid try-budget.
+        let state = SlotState {
+            active: Slot::B,
+            pending: Some(Slot::A),
+            tries: 1,
+        };
+        assert_eq!(state.rollback().active, Slot::B);
+        assert_eq!(state.rollback().pending, None);
+        assert_eq!(state.rollback().tries, 0);
+    }
+
+    #[test]
+    fn rollback_after_promotion_stages_previous_slot() {
+        // Update promoted to B: manual rollback must not be a
+        // no-op. It stages A as pending with a fresh try budget.
+        let promoted = SlotState::default().stage_update(3).1.mark_good();
+        assert_eq!(promoted.active, Slot::B);
+        let rolled = promoted.rollback();
+        assert_eq!(
+            rolled,
+            SlotState {
+                active: Slot::B,
+                pending: Some(Slot::A),
+                tries: ROLLBACK_TRIES,
+            }
+        );
+        // Next boot is the previous slot, one try consumed.
+        let (boot, next) = rolled.decide();
+        assert_eq!(boot, Slot::A);
+        assert_eq!(next.tries, ROLLBACK_TRIES - 1);
+        // Healthy previous slot confirms and is promoted back.
+        assert_eq!(
+            next.mark_good(),
+            SlotState {
+                active: Slot::A,
+                pending: None,
+                tries: 0,
+            }
+        );
+        // And rollback works symmetrically from A.
+        let rolled = next.mark_good().rollback();
+        assert_eq!(rolled.pending, Some(Slot::B));
+        assert_eq!(rolled.tries, ROLLBACK_TRIES);
+    }
+
+    #[test]
+    fn rollback_try_budget_falls_back_to_active() {
+        // A previous slot that cannot confirm health must not
+        // trap the machine: after the fresh budget is spent the
+        // bootloader returns to the slot rollback was run from.
+        let mut state = SlotState {
+            active: Slot::B,
+            pending: None,
+            tries: 0,
+        }
+        .rollback();
+        for _ in 0..ROLLBACK_TRIES {
+            let (boot, next) = state.decide();
+            assert_eq!(boot, Slot::A);
+            state = next;
+        }
+        assert_eq!(state.tries, 0);
+        let (boot, next) = state.decide();
+        assert_eq!(boot, Slot::B, "exhausted rollback must fall back");
+        assert_eq!(next.pending, None);
+        assert_eq!(next.tries, 0);
+    }
+
+    #[test]
     fn mark_good_promotes_pending() {
         let state = SlotState::default().stage_update(3).1.mark_good();
         assert_eq!(state.active, Slot::B);
@@ -543,12 +652,14 @@ mod tests {
     #[test]
     fn pending_none_with_tries_is_ignored_not_fatal() {
         // Documented leniency (see module docs): decide boots the
-        // active slot, rollback clears the stale count.
+        // active slot and ignores the stale count; rollback
+        // replaces it with a fresh budget for the previous slot.
         let state = SlotState::parse("active=b\npending=-\ntries=5\n").unwrap();
         let (boot, next) = state.decide();
         assert_eq!(boot, Slot::B);
         assert_eq!(next, state);
-        assert_eq!(state.rollback().tries, 0);
+        assert_eq!(state.rollback().pending, Some(Slot::A));
+        assert_eq!(state.rollback().tries, ROLLBACK_TRIES);
     }
 
     /// Synthetic ext4 image: zeroed superblock with magic, the

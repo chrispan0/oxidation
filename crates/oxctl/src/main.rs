@@ -1384,7 +1384,7 @@ fn pure_update_message(verb: &str, slot: PureSlot) -> (String, u8) {
             ),
         },
         _ => (
-            format!("oxctl rollback --apply: refused on Oxidation Pure - there is no bootc deployment to roll back, and nothing was changed. Do not hand-edit slot.conf.\n{current}. Next step: a new slot that fails its health checks already rolls back automatically (bootloader try-count); for a manual flip use `oxidation-abupdate rollback --disk <disk>` if that tool is installed (`command -v oxidation-abupdate`) and you are certain of the disk device, then reboot. `oxctl doctor` shows slot and health first."),
+            format!("oxctl rollback --apply: refused on Oxidation Pure - there is no bootc deployment to roll back, and nothing was changed. Do not hand-edit slot.conf.\n{current}. Next step: a new slot that fails its health checks already rolls back automatically (bootloader try-count); to roll back manually use `oxidation-abupdate rollback --disk <disk>` if that tool is installed (`command -v oxidation-abupdate`) and you are certain of the disk device: it drops a pending slot, or if the update was already promoted it stages the previous slot for the next boot with a fresh try budget (and refuses if that slot was never populated). Then reboot, and run `oxidation-abupdate mark-good --disk <disk>` once the previous slot is healthy. `oxctl doctor` shows slot and health first."),
             1,
         ),
     }
@@ -2661,6 +2661,10 @@ mod tests {
             assert!(!out.contains("bootc not found"), "{verb}: {out}");
             assert!(!out.contains("via dnf/rpm"), "{verb}: {out}");
         }
+        let (out, _) = pure_update_message("rollback --apply", PureSlot::Known("b"));
+        assert!(out.contains("oxidation-abupdate rollback"), "{out}");
+        assert!(out.contains("previous slot"), "{out}");
+        assert!(out.contains("mark-good"), "{out}");
         let (out, _) = pure_update_message("update --apply", PureSlot::Known("b"));
         assert!(out.contains("Nothing was staged or changed"), "{out}");
         assert!(out.contains("oxidation-abupdate apply"), "{out}");

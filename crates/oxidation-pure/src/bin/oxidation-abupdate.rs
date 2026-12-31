@@ -7,7 +7,8 @@
 //!     --signing-key release.key --out bundle/
 //! oxidation-abupdate apply --disk disk.img --bundle bundle/ \
 //!     --pubkey release.pub [--esp-mib 512] [--root-mib 1024] [--tries 3]
-//! oxidation-abupdate status|mark-good|rollback --disk disk.img [--esp-mib 512]
+//! oxidation-abupdate status|mark-good|rollback --disk disk.img
+//!     [--esp-mib 512] [--root-mib 1024]
 //! ```
 //!
 //! Apply order is the atomicity story: verify signature + every payload
@@ -15,14 +16,18 @@
 //! then flip `slot.conf` to pending. A crash before the flip leaves the
 //! old slot booting; a crash after it is covered by the bootloader's
 //! try-count rollback. The running system calls `mark-good` once its
-//! health checks pass.
+//! health checks pass. `rollback` drops a pending slot; with nothing
+//! pending it stages the previous slot for the next boot with a fresh
+//! try budget (refusing if that slot holds no installed system), so a
+//! promoted update can still be undone and a bad previous slot falls
+//! back to the current one.
 
 use oxidation_pure::esp::{open_esp_region, read_esp_file_capped, write_esp_file};
 use oxidation_pure::manifest::{
     build_manifest, signing_key_from_hex, verifying_key_from_hex, Manifest,
 };
 use oxidation_pure::slot::{
-    ext4_label_field, ext4_volume_label, SlotState, EXT4_CHECKSUM_OFFSET, EXT4_LABEL_LEN,
+    ext4_label_field, ext4_volume_label, Slot, SlotState, EXT4_CHECKSUM_OFFSET, EXT4_LABEL_LEN,
     EXT4_LABEL_OFFSET, SLOT_CONF_LEN,
 };
 use oxidation_pure::{hex_encode, sha256_hex};
@@ -70,6 +75,74 @@ fn write_state(disk: &Path, esp_mib: u64, state: &SlotState) -> Result<(), Strin
         state.render().as_bytes(),
     )
     .map_err(|e| e.to_string())
+}
+
+/// Byte offset of a slot's root partition in the Pure layout
+/// (p1 ESP, p2 root-a, p3 root-b, p4 var). Checked arithmetic:
+/// operator-supplied sizes must error, not wrap.
+fn root_offset(esp_mib: u64, root_mib: u64, slot: Slot) -> Result<u64, String> {
+    esp_mib
+        .checked_mul(1024 * 1024)
+        .and_then(|esp| {
+            root_mib
+                .checked_mul(1024 * 1024)
+                .and_then(|root| root.checked_mul(slot.root_partition() as u64 - 2))
+                .and_then(|roots| ESP_OFFSET.checked_add(esp)?.checked_add(roots))
+        })
+        .ok_or_else(|| "--esp-mib/--root-mib too large".to_string())
+}
+
+/// Refuse a post-promotion rollback to a slot that was never
+/// populated (fresh install: the other root partition is formatted
+/// but its ESP slot dir holds no kernel/initrd). Slot state alone
+/// cannot express this, so check the disk: ESP kernel + initrd
+/// present and non-empty, root partition labelled for the slot
+/// (the label PID 1 requires before it will mount it).
+fn check_slot_populated(
+    disk: &Path,
+    esp_mib: u64,
+    root_mib: u64,
+    slot: Slot,
+) -> Result<(), String> {
+    for name in ["vmlinuz", "initrd.img"] {
+        let path = format!("{}/{name}", slot.esp_dir());
+        let bytes = read_esp_file_capped(esp_region(disk, esp_mib)?, &path, 128 * 1024 * 1024)
+            .map_err(|e| {
+                format!(
+                    "cannot roll back: slot {slot} has no installed system \
+                         to roll back to (reading {path} on the ESP failed: {e}); \
+                         slot state left unchanged"
+                )
+            })?;
+        if bytes.is_empty() {
+            return Err(format!(
+                "cannot roll back: slot {slot} has no installed system to \
+                 roll back to ({path} on the ESP is empty); slot state \
+                 left unchanged"
+            ));
+        }
+    }
+    let mut file = std::fs::File::open(disk).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(
+        root_offset(esp_mib, root_mib, slot)? + EXT4_LABEL_OFFSET as u64,
+    ))
+    .map_err(|e| e.to_string())?;
+    let mut label = [0_u8; EXT4_LABEL_LEN];
+    file.read_exact(&mut label).map_err(|e| {
+        format!(
+            "cannot roll back: could not read slot {slot} root partition \
+             label ({e}); slot state left unchanged"
+        )
+    })?;
+    if label != ext4_label_field(slot) {
+        return Err(format!(
+            "cannot roll back: slot {slot} root partition is not labelled \
+             {} (it was never populated by an install or update); slot \
+             state left unchanged",
+            slot.root_label()
+        ));
+    }
+    Ok(())
 }
 
 fn keygen(args: &[String]) -> Result<(), String> {
@@ -191,15 +264,7 @@ fn apply(args: &[String]) -> Result<(), String> {
                 println!("wrote ESP {path} ({} bytes)", bytes.len());
             }
             "rootfs.img" => {
-                let root_offset = esp_mib
-                    .checked_mul(1024 * 1024)
-                    .and_then(|esp| {
-                        root_mib
-                            .checked_mul(1024 * 1024)
-                            .and_then(|root| root.checked_mul(target.root_partition() as u64 - 2))
-                            .and_then(|roots| ESP_OFFSET.checked_add(esp)?.checked_add(roots))
-                    })
-                    .ok_or("--esp-mib/--root-mib too large")?;
+                let root_offset = root_offset(esp_mib, root_mib, target)?;
                 let mut file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -292,9 +357,23 @@ fn main() {
                     println!("OXIDATION_ABUPDATE_MARK_GOOD_OK active={}", next.active);
                 }
                 _ => {
+                    let root_mib: u64 = arg_value(&args, "--root-mib")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1024);
+                    // Nothing pending means the update was already
+                    // promoted: rollback stages the previous slot,
+                    // but only if it holds an installed system.
+                    if state.pending.is_none() {
+                        check_slot_populated(&disk, esp_mib, root_mib, state.active.other())?;
+                    }
                     let next = state.rollback();
                     write_state(&disk, esp_mib, &next)?;
-                    println!("OXIDATION_ABUPDATE_ROLLBACK_OK active={}", next.active);
+                    println!(
+                        "OXIDATION_ABUPDATE_ROLLBACK_OK active={} pending={} tries={}",
+                        next.active,
+                        next.pending.map(|s| s.as_char()).unwrap_or('-'),
+                        next.tries
+                    );
                 }
             }
             Ok(())

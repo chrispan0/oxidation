@@ -137,6 +137,16 @@ pinned by SHA-256 and size. `oxidation-abupdate apply`:
    means automatic rollback (proven with a deliberately failing
    slot).
 
+`oxidation-abupdate rollback --disk <disk>` is the manual path: with
+a slot pending it drops the pending slot; with nothing pending (the
+update was already promoted) it stages the previous slot as pending
+with a fresh try budget, so the previous system boots next, is
+promoted back by `mark-good` once healthy, and falls back to the
+current slot if it cannot confirm health. It refuses, leaving slot
+state unchanged, when the previous slot holds no installed system
+(no ESP kernel/initrd, or a root partition not labelled for that
+slot) — on a fresh install there is nothing to roll back to.
+
 Transport is untrusted by design (HTTPS/rustls fetch, OCI registry,
 USB stick): the ed25519 manifest signature is the trust, exactly as
 the OCI signature was for bootc, minus bootc. `oxpkg`'s staged-reboot
