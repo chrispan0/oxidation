@@ -1532,8 +1532,13 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
                 match mount_ext4_defcontext(
                     root_device.as_str(),
                     "/sysroot",
+                    // No NOSUID on the slot root: /bin/newuidmap and
+                    // /bin/newgidmap are setuid helpers, and a nosuid
+                    // root mount silently strips their privilege on
+                    // exec, breaking rootless compose range mapping
+                    // (measured 2026-12-31). The root stays read-only
+                    // and nodev; /var keeps nosuid,nodev.
                     rustix::mount::MountFlags::RDONLY
-                        | rustix::mount::MountFlags::NOSUID
                         | rustix::mount::MountFlags::NODEV
                         | rustix::mount::MountFlags::NOATIME,
                     "rootfs_t",
@@ -1780,8 +1785,19 @@ fn switch_root(
     }
     rustix::fs::sync();
     env::set_current_dir("/sysroot").map_err(|e| format!("chdir /sysroot: {e}"))?;
-    rustix::process::chroot("/sysroot").map_err(|e| format!("chroot /sysroot: {e}"))?;
-    env::set_current_dir("/").map_err(|e| format!("chdir / after chroot: {e}"))?;
+    // Move the slot root onto / and chroot(".") instead of
+    // chroot("/sysroot"): a process whose fs root differs from its
+    // mount-namespace root is chrooted, and the kernel refuses
+    // unshare(CLONE_NEWUSER) with EPERM for every descendant, which
+    // broke rootless compose for uid 1000 system-wide (measured
+    // 2026-12-31; chroot("/") succeeds, chroot(subdir) EPERMs).
+    // After MS_MOVE the slot root IS the mount-namespace root, so
+    // chroot(".") leaves fs root == mount root and user namespaces
+    // work. This is the util-linux switch_root sequence.
+    rustix::mount::mount_move(".", "/")
+        .map_err(|e| format!("move slot root onto /: {e}"))?;
+    rustix::process::chroot(".").map_err(|e| format!("chroot . after move: {e}"))?;
+    env::set_current_dir("/").map_err(|e| format!("chdir / after switch_root: {e}"))?;
     // Point of no return: exec stage 2 from the persistent root.
     let error = Command::new("/bin/oxidation-init")
         .arg("--pure")
