@@ -1794,8 +1794,7 @@ fn switch_root(
     // After MS_MOVE the slot root IS the mount-namespace root, so
     // chroot(".") leaves fs root == mount root and user namespaces
     // work. This is the util-linux switch_root sequence.
-    rustix::mount::mount_move(".", "/")
-        .map_err(|e| format!("move slot root onto /: {e}"))?;
+    rustix::mount::mount_move(".", "/").map_err(|e| format!("move slot root onto /: {e}"))?;
     rustix::process::chroot(".").map_err(|e| format!("chroot . after move: {e}"))?;
     env::set_current_dir("/").map_err(|e| format!("chdir / after switch_root: {e}"))?;
     // Point of no return: exec stage 2 from the persistent root.
