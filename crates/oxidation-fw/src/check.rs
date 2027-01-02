@@ -65,18 +65,27 @@ fn risky_rich_rule(rule: &str) -> bool {
         })
         .filter(|token| !token.is_empty())
         .collect();
+    let wildcard = |address: &str| {
+        matches!(
+            address.trim_matches('"'),
+            "0.0.0.0" | "0.0.0.0/0" | "::" | "::/0"
+        )
+    };
     tokens
         .iter()
         .any(|token| matches!(*token, "accept" | "forward-port"))
-        && tokens.windows(2).any(|pair| {
+        && (tokens.windows(2).any(|pair| {
             matches!(pair[0], "source" | "destination")
-                && pair[1].strip_prefix("address=").is_some_and(|address| {
-                    matches!(
-                        address.trim_matches('"'),
-                        "0.0.0.0" | "0.0.0.0/0" | "::" | "::/0"
-                    )
-                })
-        })
+                && pair[1].strip_prefix("address=").is_some_and(wildcard)
+        }) || tokens.windows(3).any(|triple| {
+            // A negated non-wildcard source still permits nearly every
+            // sender; only NOT wildcard (permits nobody) is narrow.
+            triple[0] == "source"
+                && triple[1] == "NOT"
+                && triple[2]
+                    .strip_prefix("address=")
+                    .is_some_and(|address| !wildcard(address))
+        }))
 }
 
 fn risks(listing: &Listing<'_>) -> Vec<String> {
@@ -193,6 +202,8 @@ mod tests {
     rule family="ipv6" source NOT address="::/0" accept
     rule family="ipv6" source address="::1/128" accept
     rule family="ipv6" source address="::/0" drop
+    rule family="ipv4" source NOT address="10.0.0.0/8" service name="ssh" accept
+    rule family="ipv6" source NOT address="::1/128" forward-port to-port="8080" protocol="tcp" port="80"
 "#,
         )
         .unwrap();
@@ -213,6 +224,8 @@ mod tests {
                 r#"rich rule family="ipv6" source address="::/0" service name="ssh" accept"#,
                 r#"rich rule family="ipv6" destination address="::" port port="443" protocol="tcp" accept"#,
                 r#"rich rule family="ipv6" source address="::/0" forward-port to-port="8080" protocol="tcp" port="80""#,
+                r#"rich rule family="ipv4" source NOT address="10.0.0.0/8" service name="ssh" accept"#,
+                r#"rich rule family="ipv6" source NOT address="::1/128" forward-port to-port="8080" protocol="tcp" port="80""#,
             ]
         );
     }
