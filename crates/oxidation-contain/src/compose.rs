@@ -664,11 +664,18 @@ fn parse_port(text: &str) -> Result<Port, String> {
                 "compose: port {text:?} has an unterminated [IPv6] host address"
             ));
         };
-        if ip.contains('%') || ip.parse::<Ipv6Addr>().is_err() {
-            return Err(format!(
-                "compose: port {text:?} host address {ip:?} is not a plain IPv6 address (zone ids unsupported)"
-            ));
-        }
+        // Store the canonical spelling: "0:0:0:0:0:0:0:1" and
+        // "::1" are the same bind, and every later comparison
+        // (publish conflicts, plan file, display) must see one
+        // form, not the spelling the file happened to use.
+        let addr: Ipv6Addr = match ip.parse() {
+            Ok(addr) if !ip.contains('%') => addr,
+            _ => {
+                return Err(format!(
+                    "compose: port {text:?} host address {ip:?} is not a plain IPv6 address (zone ids unsupported)"
+                ));
+            }
+        };
         let parts: Vec<&str> = tail.split(':').collect();
         let (host, container) = match parts.as_slice() {
             ["", host, container] => (*host, *container),
@@ -687,7 +694,7 @@ fn parse_port(text: &str) -> Result<Port, String> {
             }
         };
         return Ok(Port {
-            host_ip: Some(ip.to_string()),
+            host_ip: Some(addr.to_string()),
             host: Some(parse("host", host)?),
             container: parse("container", container)?,
             protocol,
@@ -698,12 +705,15 @@ fn parse_port(text: &str) -> Result<Port, String> {
         [container] => (None, None, *container),
         [host, container] => (None, Some(*host), *container),
         [ip, host, container] => {
-            if ip.parse::<Ipv4Addr>().is_err() {
-                return Err(format!(
-                    "compose: port {text:?} host address {ip:?} is not an IPv4 address (IPv6 publishes use [addr]:host:container)"
-                ));
-            }
-            (Some(ip.to_string()), Some(*host), *container)
+            let addr: Ipv4Addr = match ip.parse() {
+                Ok(addr) => addr,
+                Err(_) => {
+                    return Err(format!(
+                        "compose: port {text:?} host address {ip:?} is not an IPv4 address (IPv6 publishes use [addr]:host:container)"
+                    ));
+                }
+            };
+            (Some(addr.to_string()), Some(*host), *container)
         }
         _ => {
             return Err(format!(
@@ -921,7 +931,19 @@ pub fn validate_publish(file: &ComposeFile, uid: Option<u32>) -> Result<(), Stri
                 };
                 let same_family =
                     family(seen_ip).unwrap_or(false) == family(&port.host_ip).unwrap_or(false);
+                // Compare parsed addresses, not spellings: a
+                // Port built without parse_port may carry a
+                // non-canonical form ("0:0:0:0:0:0:0:1") of an
+                // address already seen as "::1".
+                let parsed = |ip: &Option<String>| -> Option<IpAddr> {
+                    ip.as_deref().and_then(|text| text.parse().ok())
+                };
+                let same_addr = match (parsed(seen_ip), parsed(&port.host_ip)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
                 let ip_overlap = seen_ip == &port.host_ip
+                    || same_addr
                     || (same_family && (is_wildcard(seen_ip) || is_wildcard(&port.host_ip)));
                 if ip_overlap && *seen_host == host && *seen_proto == port.protocol {
                     return Err(format!(
@@ -1930,15 +1952,28 @@ services:
         let ports = &file.service("a").unwrap().ports;
         assert_eq!(ports[0].host_ip.as_deref(), Some("::1"));
         assert_eq!(ports[0].host, Some(18080));
+        // Non-canonical spellings are stored canonically.
+        let spelled =
+            "services:\n  a:\n    image: busybox\n    ports: [\"[0:0:0:0:0:0:0:1]:18084:80\"]\n";
+        let spelled = parse_compose(spelled).unwrap();
+        assert_eq!(
+            spelled.service("a").unwrap().ports[0].host_ip.as_deref(),
+            Some("::1")
+        );
         // Same port on v4 loopback + v6 loopback coexists; the
         // bare (IPv4 wildcard) form coexists with [::1] too.
         let mixed = "services:\n  a:\n    image: busybox\n    ports: [\"18081:80\"]\n  b:\n    image: busybox\n    ports: [\"[::1]:18081:80\"]\n";
         assert!(parse_compose(mixed).is_ok());
         // [::] wildcard overlaps a specific v6 bind; duplicate
-        // [::1] overlaps itself.
+        // [::1] overlaps itself, including under a non-canonical
+        // spelling of the same address (regression: the conflict
+        // check compared host_ip strings, so "[::1]:18083:80"
+        // plus "[0:0:0:0:0:0:0:1]:18083:81" parsed clean and
+        // only failed later at bind time).
         for bad in [
             "services:\n  a:\n    image: busybox\n    ports: [\"[::]:18082:80\"]\n  b:\n    image: busybox\n    ports: [\"[::1]:18082:80\"]\n",
             "services:\n  a:\n    image: busybox\n    ports: [\"[::1]:18083:80\", \"[::1]:18083:81\"]\n",
+            "services:\n  a:\n    image: busybox\n    ports: [\"[::1]:18083:80\"]\n  b:\n    image: busybox\n    ports: [\"[0:0:0:0:0:0:0:1]:18083:81\"]\n",
         ] {
             assert!(
                 parse_compose(bad).unwrap_err().contains("both publish"),
