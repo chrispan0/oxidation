@@ -217,13 +217,18 @@ pub fn answer_query(zone: &DnsZone, packet: &[u8]) -> Option<Vec<u8>> {
 fn parse_question(packet: &[u8]) -> Option<(String, u16, u16, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut pos = 12usize;
+    // Wire form (label lengths + labels + root zero) is capped at
+    // 255 bytes; a longer name is protocol-invalid and echoing it
+    // in an NXDOMAIN reply would hand back an oversized packet.
+    let mut wire_len = 1usize; // root zero
     loop {
         let len = *packet.get(pos)? as usize;
         pos += 1;
         if len == 0 {
             break;
         }
-        if len > 63 || pos + len > packet.len() {
+        wire_len += 1 + len;
+        if len > 63 || wire_len > 255 || pos + len > packet.len() {
             return None;
         }
         let label = std::str::from_utf8(&packet[pos..pos + len]).ok()?;
@@ -347,6 +352,32 @@ mod tests {
         assert!(answer_query(&zone(), &truncated).is_none());
         // Oversized.
         assert!(answer_query(&zone(), &vec![0u8; MAX_PACKET + 1]).is_none());
+    }
+
+    #[test]
+    fn qname_wire_length_capped_at_255() {
+        // Wire form is label lengths + labels + root zero, capped
+        // at 255 bytes: 63+63+63+61 labels encode to exactly 255
+        // and parse (unknown name, so NXDOMAIN); one byte more is
+        // protocol-invalid and must be dropped, not echoed back in
+        // an oversized NXDOMAIN reply.
+        let at_cap = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        let response = answer_query(&zone(), &query(&at_cap, TYPE_A)).unwrap();
+        assert_eq!(response[3] & 0x0f, 3, "at-cap name is NXDOMAIN");
+        let over_cap = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62),
+        ]
+        .join(".");
+        assert!(answer_query(&zone(), &query(&over_cap, TYPE_A)).is_none());
     }
 
     #[test]
