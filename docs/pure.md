@@ -87,7 +87,9 @@ ESP + root-a + root-b + ext4 var, admin key and console password
 hash injected at install, host key generated at first boot and
 kept across reboot, **switch_root into the persistent slot root**
 (stage 1 initramfs moves var/dev/proc/sys/run/tmp, deletes the
-initramfs, chroots, execs stage 2 PID 1 from the read-only root;
+initramfs, moves the slot root onto `/` with `MS_MOVE` and
+`chroot(".")` so user namespaces work for rootless compose,
+execs stage 2 PID 1 from the read-only root;
 ready marker `root=persistent`, `/` is ext4 ro and `/var` ext4 rw
 in `/proc/mounts`), guard default-deny (DHCP + SSH) applied
 before networking, SSH on port 22, marker persistence across

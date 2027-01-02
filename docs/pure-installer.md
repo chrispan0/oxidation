@@ -124,7 +124,13 @@ oxidation-pure-install --out disk.img --bootloader BOOTX64.EFI \
 4. **switch_root** (installed disks): verify the slot root has a
    runnable PID 1, parseable config and slot-release, move
    var/dev/proc/sys/run/tmp into it, delete the initramfs
-   contents, chroot, and exec stage 2 PID 1 from the persistent
+   contents, move the slot root onto `/` (`MS_MOVE`) and
+   `chroot(".")` — not `chroot("/sysroot")`, which left the
+   caller chrooted and made the kernel refuse
+   `unshare(CLONE_NEWUSER)` with EPERM, breaking rootless
+   compose (measured and guest-proven 2026-12-31: enforcing
+   boot, `compose up`/`ps`/`down` OK, 0 AVC) — and exec
+   stage 2 PID 1 from the persistent
    read-only root (`OX_PURE_STAGE=2` plus a one-shot root-only
    handoff file stage 1 leaves on the moved `/run`, consumed by
    stage 2; the env marker alone is never trusted because the
@@ -315,9 +321,12 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
 
 - A/B update swaps kernel+initramfs on the ESP plus the root
   partition payload; the running root is the slot partition
-  after switch_root. The slot root is mounted `ro,nosuid,nodev`,
-  so setuid helpers (sudo-rs) cannot work from it yet — sudo
-  auth is a named gap, not a silent break.
+  after switch_root. The slot root is mounted `ro,nodev`
+  (no `nosuid`: the setuid `newuidmap`/`newgidmap` helpers
+  rootless compose needs must keep their privilege on exec,
+  guest-proven 2026-12-31; `/var` keeps `nosuid,nodev`).
+  Sudo is still absent from the image — sudo auth is a named
+  gap, not a silent break.
 - ext4 formatting/population is `mke2fs -d` (C, e2fsprogs) under
   the documented exception in docs/pure-boot-update.md:
   build hosts and the live initramfs only (static, pinned
