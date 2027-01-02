@@ -107,7 +107,9 @@ Cargo feature, on by default — a build without it refuses
   publication time by default) and `expires=`. A fetched index
   with a lower serial than the cached one is refused, so a
   replayed old signed index cannot pin a client to old packages;
-  an expired index is refused.
+  once a serial is cached, an index with no serial at all is
+  refused the same way (it would otherwise erase the cached pin).
+  An expired index is refused.
 - Verified bytes are cached under `--cache` in the repository
   layout (unverified bytes never enter the cache). `--offline`
   installs from that cache only, re-verifying index, manifests,

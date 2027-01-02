@@ -581,12 +581,24 @@ pub fn parse_manifest_body_unverified(text: &str) -> Result<PackageManifest, Str
 }
 
 fn check_index_freshness(index: &SignedIndex, cached_serial: Option<u64>) -> Result<(), String> {
-    if let (Some(serial), Some(cached)) = (index.serial, cached_serial) {
-        if serial < cached {
+    // Once a serial has been cached, an index with no serial at
+    // all (signed before the serial feature, or on a pre-epoch
+    // clock) is a rollback too: accepting it would also overwrite
+    // the cache and erase the pin for every later fetch. With no
+    // cached pin (first contact, local repo, --offline) a
+    // serial-less index stays acceptable for legacy repositories.
+    match (index.serial, cached_serial) {
+        (Some(serial), Some(cached)) if serial < cached => {
             return Err(format!(
-                "repository index serial {serial} is older than the cached                  serial {cached}: refusing a rolled-back index"
+                "repository index serial {serial} is older than the cached serial {cached}: refusing a rolled-back index"
             ));
         }
+        (None, Some(cached)) => {
+            return Err(format!(
+                "repository index has no serial but the cached serial is {cached}: refusing a rolled-back index"
+            ));
+        }
+        _ => {}
     }
     if let Some(expires) = index.expires {
         let now = std::time::SystemTime::now()
@@ -2600,6 +2612,37 @@ mod tests {
         let mut transport: Option<Box<dyn Transport>> = Some(Box::new(LocalTransport));
         let err = list_with_transport(&remote, true, &mut transport).unwrap_err();
         assert!(err.contains("rolled-back"), "{err}");
+    }
+
+    #[test]
+    fn network_index_without_serial_refused_after_serial_cached() {
+        let (_base, config) = fixture("net-serial-none");
+        build_index_serial(&config.repo, &test_key(), Some(100)).unwrap();
+        let server = TestServer::start(repo_routes(&config.repo));
+        let remote = remote_config(&config, server.port);
+        let mut transport: Option<Box<dyn Transport>> = Some(Box::new(LocalTransport));
+        list_with_transport(&remote, true, &mut transport).unwrap();
+        // A replayed older index with no serial= line at all (signed
+        // before the serial feature, or on a pre-epoch clock) must
+        // not slip past the anti-rollback pin, and must not erase
+        // the cached serial-100 index it would replace.
+        let serial_less = sign_canonical(&index_canonical(&[], None), &test_key());
+        server.set(
+            "/index.txt",
+            (200, Vec::new(), serial_less.into_bytes(), false),
+        );
+        let mut transport: Option<Box<dyn Transport>> = Some(Box::new(LocalTransport));
+        let err = list_with_transport(&remote, true, &mut transport).unwrap_err();
+        assert!(err.contains("no serial"), "{err}");
+        assert_eq!(cached_index_serial(&remote), Some(100));
+        // No pin cached yet: a serial-less index is still accepted
+        // (legacy repositories keep working on first contact).
+        let fresh = SignedIndex {
+            entries: Vec::new(),
+            serial: None,
+            expires: None,
+        };
+        assert!(check_index_freshness(&fresh, None).is_ok());
     }
 
     #[test]
