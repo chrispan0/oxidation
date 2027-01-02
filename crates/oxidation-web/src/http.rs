@@ -1197,14 +1197,24 @@ fn dispatch_at(
         let browser = head.method == "GET" && matches!(path, "/" | "/index.html");
         return (unauthorized(browser), true);
     };
-    // Logout requires a valid credential first (bearer or session),
-    // so it cannot be driven cross-site. Bodies are not accepted.
-    // It clears the browser cookie and revokes every session issued
+    // Logout requires a valid credential first (bearer or session).
+    // A bearer credential is explicit and cannot be forged by a
+    // third-party page, but the session cookie is ambient:
+    // SameSite=Strict withholds it cross-site yet still sends it
+    // same-site cross-origin (sibling subdomain, another port on
+    // the same IP), so cookie logout additionally passes the same
+    // CSRF check as mutations. Bodies are not accepted. Logout
+    // clears the browser cookie and revokes every session issued
     // up to now server-side, so a copied cookie dies with it.
     if kind == CredentialKind::Bearer {
         config.throttle.record_success(peer);
     }
     if head.method == "POST" && path == "/api/logout" {
+        if kind == CredentialKind::Cookie {
+            if let Err(error) = csrf_check(&head.headers, kind) {
+                return (Response::error(403, &error), false);
+            }
+        }
         if !head.body.is_empty() {
             return (Response::error(400, "login/logout take no body"), false);
         }
@@ -2157,9 +2167,19 @@ mod tests {
             (status(&first, t0 + 11), status(&second, t0 + 11)),
             (200, 200)
         );
-        // Logout with the *cookie itself* (the browser case).
+        // Logout with the *cookie itself* (the browser case), with
+        // the CSRF defence cookie-authenticated state changes need.
         let (response, _) = dispatch_at(
-            &head("POST", "/api/logout", &[("Cookie", &second)]),
+            &head(
+                "POST",
+                "/api/logout",
+                &[
+                    ("Cookie", &second),
+                    ("X-Oxidation-CSRF", "1"),
+                    ("Host", "127.0.0.1:9091"),
+                    ("Origin", "http://127.0.0.1:9091"),
+                ],
+            ),
             &probes,
             &config,
             t0 + 20,
@@ -2193,6 +2213,74 @@ mod tests {
             t0 + 40,
         );
         assert_eq!(status(&fresh, t0 + 41), 401);
+    }
+
+    #[test]
+    fn cookie_logout_requires_csrf_defence() {
+        // The session cookie is ambient: SameSite=Strict withholds it
+        // cross-site but still sends it same-site cross-origin (a
+        // sibling subdomain, or another port on the same IP), so a
+        // third-party page could otherwise drive logout and revoke
+        // every session. Cookie logout must pass the same CSRF check
+        // as mutations; bearer logout stays header-free.
+        let probes = Fake::default();
+        let config = ServeConfig {
+            token: Some(Token::new(TOKEN).unwrap()),
+            ..ServeConfig::default()
+        };
+        let bearer = format!("Bearer {TOKEN}");
+        let auth = [("Authorization", bearer.as_str())];
+        let t0 = 1_800_000_000;
+        let (response, _) =
+            dispatch_at(&head("POST", "/api/login", &auth), &probes, &config, t0);
+        assert_eq!(response.code, 200);
+        let cookie = response
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        // Ambient-cookie logout with no CSRF header/Origin: refused,
+        // and the session is NOT revoked.
+        let (response, _) = dispatch_at(
+            &head("POST", "/api/logout", &[("Cookie", &cookie)]),
+            &probes,
+            &config,
+            t0 + 10,
+        );
+        assert_eq!(response.code, 403);
+        let (response, _) = dispatch_at(
+            &head("GET", "/api/status", &[("Cookie", &cookie)]),
+            &probes,
+            &config,
+            t0 + 11,
+        );
+        assert_eq!(response.code, 200);
+        // With the CSRF header and Origin pinned to Host it works.
+        let (response, _) = dispatch_at(
+            &head(
+                "POST",
+                "/api/logout",
+                &[
+                    ("Cookie", &cookie),
+                    ("X-Oxidation-CSRF", "1"),
+                    ("Host", "127.0.0.1:9091"),
+                    ("Origin", "http://127.0.0.1:9091"),
+                ],
+            ),
+            &probes,
+            &config,
+            t0 + 20,
+        );
+        assert_eq!(response.code, 200);
+        let (response, _) = dispatch_at(
+            &head("GET", "/api/status", &[("Cookie", &cookie)]),
+            &probes,
+            &config,
+            t0 + 21,
+        );
+        assert_eq!(response.code, 401);
     }
 
     #[test]

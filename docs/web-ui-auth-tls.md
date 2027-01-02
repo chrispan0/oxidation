@@ -92,7 +92,11 @@ mints a session: a session cookie alone cannot log in or extend
 itself. Re-login ignores any stale cookie the browser also sends,
 so rotating the token cannot lock the operator out of signing in
 again. `POST /api/logout` (credential-gated) clears the browser
-cookie; sessions are stateless, so a copied session value remains
+cookie; cookie-authenticated logout must also pass the mutation
+CSRF defence (`X-Oxidation-CSRF: 1` and `Origin` pinned to
+`Host`), because the cookie is ambient same-site cross-origin
+even under `SameSite=Strict`, while bearer logout needs no
+such header; sessions are stateless, so a copied session value remains
 valid until its expiry or a token rotation. Rotate the token to
 revoke immediately. Login/logout are POSTs; the only other POSTs
 are the opt-in mutation routes, disabled by default and separately
