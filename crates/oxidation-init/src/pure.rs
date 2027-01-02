@@ -1126,6 +1126,7 @@ fn write_resolv_conf(dns: &[Ipv4Addr]) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Lease {
     addr: Ipv4Addr,
     prefix: u8,
@@ -1133,8 +1134,155 @@ struct Lease {
     dns: Vec<Ipv4Addr>,
 }
 
+/// An address a DHCP server may legitimately hand out or point at:
+/// not unspecified, loopback, link-local, multicast, or broadcast.
+/// A hostile/buggy server offering one of those must not become
+/// the host address, gateway, or a nameserver.
+fn usable_dhcp_ipv4(addr: Ipv4Addr) -> bool {
+    !addr.is_unspecified()
+        && !addr.is_loopback()
+        && !addr.is_link_local()
+        && !addr.is_multicast()
+        && !addr.is_broadcast()
+}
+
+/// Parse one DHCP reply with the same strictness as the production
+/// client in oxidation-net: BOOTREPLY, Ethernet chaddr matching our
+/// MAC, magic cookie, our xid, first occurrence of each option
+/// wins (a duplicate is a parser-smuggling vector), a truncated
+/// option rejects the packet instead of being silently dropped,
+/// the message type is exactly one byte, and yiaddr must be a
+/// usable host address. Anything else is not our reply.
+fn parse_dhcp_reply(
+    packet: &[u8],
+    xid: u32,
+    mac: [u8; 6],
+) -> Option<(u8, Ipv4Addr, BTreeMap<u8, Vec<u8>>)> {
+    if packet.len() < 240
+        || packet[0] != 2 // BOOTREPLY
+        || packet[1] != 1 // Ethernet
+        || packet[2] != 6 // hlen
+        || packet[4..8] != xid.to_be_bytes()
+        || packet[28..34] != mac
+        || packet[236..240] != [99, 130, 83, 99]
+    {
+        return None;
+    }
+    let yiaddr = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    if !usable_dhcp_ipv4(yiaddr) {
+        return None;
+    }
+    let mut options = BTreeMap::new();
+    let mut at = 240;
+    while at < packet.len() {
+        let code = packet[at];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            at += 1;
+            continue;
+        }
+        let length = *packet.get(at + 1)? as usize;
+        let value = packet.get(at + 2..at + 2 + length)?;
+        options.entry(code).or_insert_with(|| value.to_vec());
+        at += 2 + length;
+    }
+    let message_type = match options.get(&53).map(Vec::as_slice) {
+        Some([kind]) => *kind,
+        _ => return None,
+    };
+    Some((message_type, yiaddr, options))
+}
+
+/// Build the lease from an ACK's options. A subnet mask that is
+/// present must be a contiguous mask (counting set bits in
+/// 255.0.255.0 would invent a /16 the server never offered);
+/// absent keeps the documented /24. Gateway/DNS entries that are
+/// not usable addresses are dropped, never applied.
+fn lease_from_reply(addr: Ipv4Addr, options: &BTreeMap<u8, Vec<u8>>) -> Option<Lease> {
+    let prefix = match options.get(&1) {
+        None => 24,
+        Some(value) => {
+            let bytes: [u8; 4] = value.as_slice().try_into().ok()?;
+            let mask = u32::from_be_bytes(bytes);
+            let prefix = mask.leading_ones();
+            let expected = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            if mask != expected {
+                return None;
+            }
+            u8::try_from(prefix).ok()?
+        }
+    };
+    let gateway = options
+        .get(&3)
+        .filter(|value| !value.is_empty() && value.len().is_multiple_of(4))
+        .map(|value| Ipv4Addr::new(value[0], value[1], value[2], value[3]))
+        .filter(|addr| usable_dhcp_ipv4(*addr));
+    let dns = options
+        .get(&6)
+        .filter(|value| value.len().is_multiple_of(4))
+        .map(|value| {
+            value
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]))
+                .filter(|addr| {
+                    !addr.is_unspecified() && !addr.is_multicast() && !addr.is_broadcast()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Lease {
+        addr,
+        prefix,
+        gateway,
+        dns,
+    })
+}
+
+/// Wait for the wanted DHCP reply until `timeout` expires, ignoring
+/// packets that are not ours. Broadcast DHCP traffic for other
+/// clients is normal on a shared segment; a single stray packet
+/// must not end the attempt and drop the host to the static
+/// fallback while our OFFER/ACK is still in flight. A NAK while
+/// waiting for the ACK fails fast (RFC 2131: the lease is void).
+fn wait_dhcp_reply(
+    socket: &UdpSocket,
+    xid: u32,
+    mac: [u8; 6],
+    want: u8,
+    timeout: Duration,
+) -> Option<(Ipv4Addr, BTreeMap<u8, Vec<u8>>)> {
+    let deadline = Instant::now() + timeout;
+    let mut buffer = [0u8; 1500];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        socket.set_read_timeout(Some(remaining)).ok()?;
+        let (received, _) = socket.recv_from(&mut buffer).ok()?;
+        let Some((kind, addr, options)) = parse_dhcp_reply(&buffer[..received], xid, mac)
+        else {
+            continue;
+        };
+        if kind == want {
+            return Some((addr, options));
+        }
+        if want == 5 && kind == 6 {
+            return None;
+        }
+    }
+}
+
 /// Minimal one-shot DHCPv4 client (DISCOVER/OFFER/REQUEST/ACK over
-/// UDP broadcast). No renewal, no NAK handling beyond retry: track B
+/// UDP broadcast). No renewal; a NAK voids the attempt: track B
 /// owns the production client. Returns `None` on timeout so the
 /// caller can apply the documented static fallback.
 fn dhcp_once(interface: &str, index: u32, timeout: Duration) -> Option<Lease> {
@@ -1198,81 +1346,19 @@ fn dhcp_exchange(interface: &str, timeout: Duration, mac: [u8; 6], xid: u32) -> 
         packet
     };
 
-    let parse = |packet: &[u8]| -> Option<(u8, Ipv4Addr, BTreeMap<u8, Vec<u8>>)> {
-        if packet.len() < 240 || packet[4..8] != xid.to_be_bytes() {
-            return None;
-        }
-        let yiaddr = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-        let mut options = BTreeMap::new();
-        let mut at = 240;
-        while at + 1 < packet.len() {
-            let code = packet[at];
-            if code == 255 {
-                break;
-            }
-            if code == 0 {
-                at += 1;
-                continue;
-            }
-            let length = packet[at + 1] as usize;
-            if at + 2 + length > packet.len() {
-                break;
-            }
-            options.insert(code, packet[at + 2..at + 2 + length].to_vec());
-            at += 2 + length;
-        }
-        let message_type = *options.get(&53)?.first()?;
-        Some((message_type, yiaddr, options))
-    };
-
     let broadcast = (Ipv4Addr::BROADCAST, 67);
     socket.send_to(&build(1, None, None), broadcast).ok()?;
-    let mut buffer = [0u8; 1500];
-    let (received, _) = socket.recv_from(&mut buffer).ok()?;
-    let (kind, offered, options) = parse(&buffer[..received])?;
-    if kind != 2 {
-        return None;
-    }
+    let (offered, options) = wait_dhcp_reply(&socket, xid, mac, 2, timeout)?;
     let server = options
         .get(&54)
         .filter(|value| value.len() == 4)
-        .map(|value| Ipv4Addr::new(value[0], value[1], value[2], value[3]));
+        .map(|value| Ipv4Addr::new(value[0], value[1], value[2], value[3]))
+        .filter(|addr| usable_dhcp_ipv4(*addr));
     socket
         .send_to(&build(3, Some(offered), server), broadcast)
         .ok()?;
-    let (received, _) = socket.recv_from(&mut buffer).ok()?;
-    let (kind, addr, options) = parse(&buffer[..received])?;
-    if kind != 5 {
-        return None;
-    }
-    let prefix = options
-        .get(&1)
-        .filter(|value| value.len() == 4)
-        .map(|value| {
-            u32::from_be_bytes([value[0], value[1], value[2], value[3]]).count_ones() as u8
-        })
-        .unwrap_or(24);
-    let gateway = options
-        .get(&3)
-        .filter(|value| value.len() >= 4)
-        .map(|value| Ipv4Addr::new(value[0], value[1], value[2], value[3]));
-    let dns = options
-        .get(&6)
-        .map(|value| {
-            value
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]))
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(Lease {
-        addr,
-        prefix,
-        gateway,
-        dns,
-    })
+    let (addr, options) = wait_dhcp_reply(&socket, xid, mac, 5, timeout)?;
+    lease_from_reply(addr, &options)
 }
 
 fn parse_on_off(key: &str, value: &str) -> Result<bool, String> {
@@ -5969,5 +6055,101 @@ mod tests {
         let mut message = Vec::new();
         assert!(nl_attr(&mut message, 2, &vec![0u8; 65_532]).is_err());
         assert!(message.is_empty(), "refused attr must not be half-written");
+    }
+
+    fn dhcp_reply(xid: u32, mac: [u8; 6], kind: u8, yiaddr: Ipv4Addr) -> Vec<u8> {
+        let mut packet = vec![0u8; 240];
+        packet[0] = 2;
+        packet[1] = 1;
+        packet[2] = 6;
+        packet[4..8].copy_from_slice(&xid.to_be_bytes());
+        packet[16..20].copy_from_slice(&yiaddr.octets());
+        packet[28..34].copy_from_slice(&mac);
+        packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        packet.extend_from_slice(&[53, 1, kind, 255]);
+        packet
+    }
+
+    #[test]
+    fn dhcp_reply_strict_validation() {
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        let addr = Ipv4Addr::new(192, 168, 1, 50);
+        let good = dhcp_reply(7, mac, 2, addr);
+        assert_eq!(parse_dhcp_reply(&good, 7, mac).unwrap().0, 2);
+        // Not ours / malformed: wrong xid, wrong chaddr, bad
+        // cookie, BOOTREQUEST, unusable yiaddr.
+        assert!(parse_dhcp_reply(&good, 8, mac).is_none());
+        assert!(parse_dhcp_reply(&good, 7, [0x02, 0, 0, 0, 0, 2]).is_none());
+        let mut bad = good.clone();
+        bad[236] = 0;
+        assert!(parse_dhcp_reply(&bad, 7, mac).is_none());
+        let mut bad = good.clone();
+        bad[0] = 1;
+        assert!(parse_dhcp_reply(&bad, 7, mac).is_none());
+        for yiaddr in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(169, 254, 1, 9),
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::BROADCAST,
+        ] {
+            assert!(parse_dhcp_reply(&dhcp_reply(7, mac, 5, yiaddr), 7, mac).is_none());
+        }
+        // Duplicate message type: first wins, never the smuggled
+        // second value.
+        let mut dup = dhcp_reply(7, mac, 2, addr);
+        dup.truncate(243);
+        dup.extend_from_slice(&[53, 1, 5, 255]);
+        assert_eq!(parse_dhcp_reply(&dup, 7, mac).unwrap().0, 2);
+        // Truncated option rejects the packet.
+        let mut truncated = dhcp_reply(7, mac, 2, addr);
+        truncated.truncate(243);
+        truncated.extend_from_slice(&[3, 4, 192, 168]);
+        assert!(parse_dhcp_reply(&truncated, 7, mac).is_none());
+        // Two-byte message type is malformed, not an OFFER.
+        let mut wide = dhcp_reply(7, mac, 2, addr);
+        wide.truncate(240);
+        wide.extend_from_slice(&[53, 2, 2, 0, 255]);
+        assert!(parse_dhcp_reply(&wide, 7, mac).is_none());
+    }
+
+    #[test]
+    fn dhcp_lease_rejects_noncontiguous_mask_and_bad_servers() {
+        let addr = Ipv4Addr::new(192, 168, 1, 50);
+        let mut options = BTreeMap::new();
+        options.insert(1, vec![255, 0, 255, 0]);
+        assert!(lease_from_reply(addr, &options).is_none());
+        options.insert(1, vec![255, 255, 255, 0]);
+        options.insert(3, vec![0, 0, 0, 0]);
+        options.insert(6, vec![0, 0, 0, 0, 1, 1, 1, 1, 224, 0, 0, 1]);
+        let lease = lease_from_reply(addr, &options).unwrap();
+        assert_eq!(lease.prefix, 24);
+        assert_eq!(lease.gateway, None);
+        assert_eq!(lease.dns, vec![Ipv4Addr::new(1, 1, 1, 1)]);
+    }
+
+    #[test]
+    fn dhcp_wait_ignores_stray_packets_until_our_reply() {
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dest = receiver.local_addr().unwrap();
+        // Another client's OFFER and junk arrive first; ours last.
+        sender
+            .send_to(
+                &dhcp_reply(99, mac, 2, Ipv4Addr::new(10, 0, 0, 9)),
+                dest,
+            )
+            .unwrap();
+        sender.send_to(b"not dhcp", dest).unwrap();
+        sender
+            .send_to(
+                &dhcp_reply(7, mac, 2, Ipv4Addr::new(192, 168, 1, 50)),
+                dest,
+            )
+            .unwrap();
+        let (addr, _) =
+            wait_dhcp_reply(&receiver, 7, mac, 2, Duration::from_secs(5)).unwrap();
+        assert_eq!(addr, Ipv4Addr::new(192, 168, 1, 50));
     }
 }
