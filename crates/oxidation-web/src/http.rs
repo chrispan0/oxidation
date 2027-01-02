@@ -2231,8 +2231,7 @@ mod tests {
         let bearer = format!("Bearer {TOKEN}");
         let auth = [("Authorization", bearer.as_str())];
         let t0 = 1_800_000_000;
-        let (response, _) =
-            dispatch_at(&head("POST", "/api/login", &auth), &probes, &config, t0);
+        let (response, _) = dispatch_at(&head("POST", "/api/login", &auth), &probes, &config, t0);
         assert_eq!(response.code, 200);
         let cookie = response
             .set_cookie

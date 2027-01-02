@@ -886,12 +886,10 @@ fn rotation_at_history_cap_keeps_newest_previous_id() {
     // live server records; the cap must evict the oldest entry, not
     // the newest, or opt-out deletion silently skips it.
     assert!(rotated.all_ids(101).contains(&outgoing));
-    assert!(
-        !rotated
-            .previous_ids
-            .iter()
-            .any(|(id, _)| id == &format!("{:032x}", 0u32))
-    );
+    assert!(!rotated
+        .previous_ids
+        .iter()
+        .any(|(id, _)| id == &format!("{:032x}", 0u32)));
 }
 
 #[test]

@@ -328,9 +328,7 @@ fn parse_records(
             // record_type, which follow_cnames would return as a
             // valid answer and cache_positive would cache.
             _ => {
-                return Err(format!(
-                    "malformed {record_type:?} rdata length {rdlen}"
-                ));
+                return Err(format!("malformed {record_type:?} rdata length {rdlen}"));
             }
         };
         records.push(Record {
@@ -838,7 +836,7 @@ mod tests {
         assert!(parse_response(&out, 0x1234, "example.com", RecordType::A).is_err());
     }
 
-#[test]
+    #[test]
     fn rejects_dot_inside_single_label() {
         // One 11-byte label "example.com" is not the two-label name
         // example.com, but joining labels with '.' decodes both to
@@ -1020,12 +1018,38 @@ mod tests {
             out
         };
         // A with 5 rdata bytes, AAAA with 4, MX with 2, SRV with 6.
-        assert!(parse_response(&build(1, &[192, 0, 2, 1, 99]), 0x1234, "example.com", RecordType::A).is_err());
-        assert!(parse_response(&build(28, &[192, 0, 2, 1]), 0x1234, "example.com", RecordType::Aaaa).is_err());
-        assert!(parse_response(&build(15, &[0, 10]), 0x1234, "example.com", RecordType::Mx).is_err());
-        assert!(parse_response(&build(33, &[0, 1, 0, 1, 0, 80]), 0x1234, "example.com", RecordType::Srv).is_err());
+        assert!(parse_response(
+            &build(1, &[192, 0, 2, 1, 99]),
+            0x1234,
+            "example.com",
+            RecordType::A
+        )
+        .is_err());
+        assert!(parse_response(
+            &build(28, &[192, 0, 2, 1]),
+            0x1234,
+            "example.com",
+            RecordType::Aaaa
+        )
+        .is_err());
+        assert!(
+            parse_response(&build(15, &[0, 10]), 0x1234, "example.com", RecordType::Mx).is_err()
+        );
+        assert!(parse_response(
+            &build(33, &[0, 1, 0, 1, 0, 80]),
+            0x1234,
+            "example.com",
+            RecordType::Srv
+        )
+        .is_err());
         // Honest lengths still parse.
-        assert!(parse_response(&build(1, &[192, 0, 2, 1]), 0x1234, "example.com", RecordType::A).is_ok());
+        assert!(parse_response(
+            &build(1, &[192, 0, 2, 1]),
+            0x1234,
+            "example.com",
+            RecordType::A
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1056,7 +1080,9 @@ mod tests {
         encode_name(&mut target, "target.example.com").unwrap();
         let mut cname = target.clone();
         cname.push(0xee);
-        assert!(parse_response(&build(5, &cname), 0x1234, "example.com", RecordType::Cname).is_err());
+        assert!(
+            parse_response(&build(5, &cname), 0x1234, "example.com", RecordType::Cname).is_err()
+        );
         let mut mx = vec![0, 10];
         mx.extend_from_slice(&target);
         mx.push(0xee);
@@ -1066,6 +1092,8 @@ mod tests {
         srv.push(0xee);
         assert!(parse_response(&build(33, &srv), 0x1234, "example.com", RecordType::Srv).is_err());
         // Exact-length rdata still parses.
-        assert!(parse_response(&build(5, &target), 0x1234, "example.com", RecordType::Cname).is_ok());
+        assert!(
+            parse_response(&build(5, &target), 0x1234, "example.com", RecordType::Cname).is_ok()
+        );
     }
 }

@@ -1268,8 +1268,7 @@ fn wait_dhcp_reply(
         }
         socket.set_read_timeout(Some(remaining)).ok()?;
         let (received, _) = socket.recv_from(&mut buffer).ok()?;
-        let Some((kind, addr, options)) = parse_dhcp_reply(&buffer[..received], xid, mac)
-        else {
+        let Some((kind, addr, options)) = parse_dhcp_reply(&buffer[..received], xid, mac) else {
             continue;
         };
         if kind == want {
@@ -6136,20 +6135,13 @@ mod tests {
         let dest = receiver.local_addr().unwrap();
         // Another client's OFFER and junk arrive first; ours last.
         sender
-            .send_to(
-                &dhcp_reply(99, mac, 2, Ipv4Addr::new(10, 0, 0, 9)),
-                dest,
-            )
+            .send_to(&dhcp_reply(99, mac, 2, Ipv4Addr::new(10, 0, 0, 9)), dest)
             .unwrap();
         sender.send_to(b"not dhcp", dest).unwrap();
         sender
-            .send_to(
-                &dhcp_reply(7, mac, 2, Ipv4Addr::new(192, 168, 1, 50)),
-                dest,
-            )
+            .send_to(&dhcp_reply(7, mac, 2, Ipv4Addr::new(192, 168, 1, 50)), dest)
             .unwrap();
-        let (addr, _) =
-            wait_dhcp_reply(&receiver, 7, mac, 2, Duration::from_secs(5)).unwrap();
+        let (addr, _) = wait_dhcp_reply(&receiver, 7, mac, 2, Duration::from_secs(5)).unwrap();
         assert_eq!(addr, Ipv4Addr::new(192, 168, 1, 50));
     }
 }
