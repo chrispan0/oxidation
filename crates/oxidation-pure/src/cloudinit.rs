@@ -836,8 +836,10 @@ mod tests {
         std::fs::create_dir_all(&ssh_dir).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("/dev/null", ssh_dir.join("authorized_keys")).unwrap();
-        let mut config = CloudConfig::default();
-        config.instance_id = Some("iid-retry".to_string());
+        let mut config = CloudConfig {
+            instance_id: Some("iid-retry".to_string()),
+            ..Default::default()
+        };
         parse_user_data(
             &format!("#cloud-config\nssh_authorized_keys:\n  - {KEY}\n"),
             &mut config,
