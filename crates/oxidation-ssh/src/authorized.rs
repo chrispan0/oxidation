@@ -249,9 +249,21 @@ fn parse_expiry(value: &str) -> Result<u64, String> {
     } else {
         (0, 0, 0)
     };
+    // Real calendar dates only: days-from-civil would otherwise roll
+    // an impossible date (Feb 30, Apr 31, Feb 29 in a non-leap year)
+    // into the next month, keeping the key alive past the date the
+    // operator wrote.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
     if !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || day < 1
+        || day > days_in_month
         || hour > 23
         || minute > 59
         || second > 60
@@ -521,6 +533,12 @@ mod tests {
         assert_eq!(parse_expiry("20270101120000").unwrap(), 1_798_804_800);
         assert!(parse_expiry("20271301").is_err());
         assert!(parse_expiry("tomorrow").is_err());
+        // Impossible calendar dates must not roll over into the next
+        // month: that would keep the key alive past the written date.
+        assert!(parse_expiry("20270230").is_err());
+        assert!(parse_expiry("20270431").is_err());
+        assert!(parse_expiry("20270229").is_err());
+        assert!(parse_expiry("20280229").is_ok());
         let parsed =
             parse_authorized_keys(&format!("expiry-time=\"20270101\" ssh-ed25519 {BLOB}\n"))
                 .unwrap();
