@@ -71,7 +71,10 @@ fn risky_rich_rule(rule: &str) -> bool {
         && tokens.windows(2).any(|pair| {
             matches!(pair[0], "source" | "destination")
                 && pair[1].strip_prefix("address=").is_some_and(|address| {
-                    matches!(address.trim_matches('"'), "0.0.0.0" | "0.0.0.0/0")
+                    matches!(
+                        address.trim_matches('"'),
+                        "0.0.0.0" | "0.0.0.0/0" | "::" | "::/0"
+                    )
                 })
         })
 }
@@ -184,6 +187,12 @@ mod tests {
     rule family="ipv4" source NOT address="0.0.0.0/0" accept
     rule family="ipv4" source address="10.0.0.0/8" accept
     rule family="ipv4" source address="0.0.0.0/0" log prefix="please accept this" drop
+    rule family="ipv6" source address="::/0" service name="ssh" accept
+    rule family="ipv6" destination address="::" port port="443" protocol="tcp" accept
+    rule family="ipv6" source address="::/0" forward-port to-port="8080" protocol="tcp" port="80"
+    rule family="ipv6" source NOT address="::/0" accept
+    rule family="ipv6" source address="::1/128" accept
+    rule family="ipv6" source address="::/0" drop
 "#,
         )
         .unwrap();
@@ -201,6 +210,9 @@ mod tests {
                 r#"rich rule family="ipv4" source address="0.0.0.0/0" service name="ssh" accept"#,
                 r#"rich rule family="ipv4" destination address="0.0.0.0" port port="443" protocol="tcp" accept"#,
                 r#"rich rule family="ipv4" source address="0.0.0.0/0" forward-port to-port="8080" protocol="tcp" port="80""#,
+                r#"rich rule family="ipv6" source address="::/0" service name="ssh" accept"#,
+                r#"rich rule family="ipv6" destination address="::" port port="443" protocol="tcp" accept"#,
+                r#"rich rule family="ipv6" source address="::/0" forward-port to-port="8080" protocol="tcp" port="80""#,
             ]
         );
     }

@@ -61,7 +61,8 @@ For services and ports, the report lists entries and counts under
 `only-runtime`, `only-permanent`, and `in-both`. Port ranges are compared
 as listed entries. The report also flags `telnet`, `ftp`, and `tftp`
 services, port entries covering 21, 23, or 69, and permitting rich rules
-with a non-inverted `0.0.0.0` or `0.0.0.0/0` source or destination.
+with a non-inverted wildcard source or destination (`0.0.0.0`,
+`0.0.0.0/0`, `::`, or `::/0`).
 Risk flags come from the two zone listings and do not affect the exit code.
 
 | Code | Meaning for `check` |
