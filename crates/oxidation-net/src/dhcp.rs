@@ -260,10 +260,40 @@ pub struct Lease {
     pub acquired_unix: u64,
 }
 
+/// An address a DHCP server may legitimately hand out or point at
+/// as host/router/broadcast/server: not unspecified, loopback,
+/// link-local, multicast, or broadcast. Mirrors the init client's
+/// strict reply check (queued patch 16); a hostile/buggy server
+/// offering one of those must not become the host address or the
+/// default route the link manager applies.
+fn usable_host_ipv4(addr: Ipv4Addr) -> bool {
+    !addr.is_unspecified()
+        && !addr.is_loopback()
+        && !addr.is_link_local()
+        && !addr.is_multicast()
+        && !addr.is_broadcast()
+}
+
+/// DNS/NTP servers may legitimately be loopback (local resolver)
+/// or link-local, but never unspecified, multicast, or broadcast.
+fn usable_server_ipv4(addr: Ipv4Addr) -> bool {
+    !addr.is_unspecified() && !addr.is_multicast() && !addr.is_broadcast()
+}
+
+/// The leasing server: SERVER_ID if usable, else siaddr if usable,
+/// else unspecified (renewal then stays broadcast/rebind only).
+fn usable_server_id(packet: &Packet) -> Ipv4Addr {
+    packet
+        .option_ipv4(opt::SERVER_ID)
+        .filter(|addr| usable_host_ipv4(*addr))
+        .or_else(|| Some(packet.siaddr).filter(|addr| usable_host_ipv4(*addr)))
+        .unwrap_or(Ipv4Addr::UNSPECIFIED)
+}
+
 impl Lease {
     fn from_ack(packet: &Packet, acquired_unix: u64) -> Result<Self, String> {
-        if packet.yiaddr.is_unspecified() {
-            return Err("ACK with no yiaddr".into());
+        if !usable_host_ipv4(packet.yiaddr) {
+            return Err("ACK with unusable yiaddr".into());
         }
         let mask = packet
             .option_ipv4(opt::SUBNET_MASK)
@@ -294,12 +324,26 @@ impl Lease {
         Ok(Self {
             address: packet.yiaddr,
             prefix_len,
-            routers: packet.option_ipv4_list(opt::ROUTER),
-            dns_servers: packet.option_ipv4_list(opt::DNS),
-            ntp_servers: packet.option_ipv4_list(opt::NTP),
+            routers: packet
+                .option_ipv4_list(opt::ROUTER)
+                .into_iter()
+                .filter(|addr| usable_host_ipv4(*addr))
+                .collect(),
+            dns_servers: packet
+                .option_ipv4_list(opt::DNS)
+                .into_iter()
+                .filter(|addr| usable_server_ipv4(*addr))
+                .collect(),
+            ntp_servers: packet
+                .option_ipv4_list(opt::NTP)
+                .into_iter()
+                .filter(|addr| usable_server_ipv4(*addr))
+                .collect(),
             domain: packet.option_string(opt::DOMAIN),
-            broadcast: packet.option_ipv4(opt::BROADCAST),
-            server: packet.option_ipv4(opt::SERVER_ID).unwrap_or(packet.siaddr),
+            broadcast: packet
+                .option_ipv4(opt::BROADCAST)
+                .filter(|addr| usable_host_ipv4(*addr)),
+            server: usable_server_id(packet),
             lease_secs,
             t1_secs: t1,
             t2_secs: t2,
@@ -619,11 +663,11 @@ impl<T: Transport> Client<T> {
             let Some(offer) = self.wait_reply(xid, timeout, &[MessageType::Offer])? else {
                 continue;
             };
-            if offer.yiaddr.is_unspecified() {
-                last_error = "OFFER with no yiaddr".into();
+            if !usable_host_ipv4(offer.yiaddr) {
+                last_error = "OFFER with unusable yiaddr".into();
                 continue;
             }
-            let server = offer.option_ipv4(opt::SERVER_ID).unwrap_or(offer.siaddr);
+            let server = usable_server_id(&offer);
             let mut request = self.base_packet(xid, MessageType::Request);
             request
                 .options
@@ -994,6 +1038,50 @@ mod tests {
             u32::try_from(u64::from(u32::MAX) * 7 / 8).unwrap()
         );
         assert_eq!(lease.expires_unix(), u64::MAX);
+    }
+
+    #[test]
+    fn ack_rejects_unusable_addresses_and_filters_bad_servers() {
+        // A hostile/buggy server must not hand us a loopback,
+        // link-local, multicast or broadcast host address, and
+        // unusable router/DNS/NTP/broadcast/server entries must
+        // never reach the validated Lease the link manager applies.
+        let mut options = BTreeMap::new();
+        options.insert(opt::MESSAGE_TYPE, vec![MessageType::Ack as u8]);
+        options.insert(opt::SERVER_ID, vec![224, 0, 0, 1]);
+        options.insert(opt::SUBNET_MASK, vec![255, 255, 255, 0]);
+        options.insert(opt::LEASE_TIME, 3600u32.to_be_bytes().to_vec());
+        options.insert(opt::ROUTER, vec![0, 0, 0, 0, 192, 168, 7, 1]);
+        options.insert(opt::DNS, vec![0, 0, 0, 0, 1, 1, 1, 1, 224, 0, 0, 1]);
+        options.insert(opt::NTP, vec![255, 255, 255, 255, 192, 168, 7, 2]);
+        options.insert(opt::BROADCAST, vec![127, 0, 0, 1]);
+        let packet = |yiaddr| Packet {
+            op: 2,
+            xid: 1,
+            secs: 0,
+            broadcast: false,
+            ciaddr: Ipv4Addr::UNSPECIFIED,
+            yiaddr,
+            siaddr: Ipv4Addr::UNSPECIFIED,
+            giaddr: Ipv4Addr::UNSPECIFIED,
+            chaddr: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            options: options.clone(),
+        };
+        for yiaddr in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(169, 254, 1, 9),
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::BROADCAST,
+        ] {
+            assert!(Lease::from_ack(&packet(yiaddr), 100).is_err(), "{yiaddr}");
+        }
+        let lease = Lease::from_ack(&packet(Ipv4Addr::new(192, 168, 7, 42)), 100).unwrap();
+        assert_eq!(lease.routers, vec![Ipv4Addr::new(192, 168, 7, 1)]);
+        assert_eq!(lease.dns_servers, vec![Ipv4Addr::new(1, 1, 1, 1)]);
+        assert_eq!(lease.ntp_servers, vec![Ipv4Addr::new(192, 168, 7, 2)]);
+        assert_eq!(lease.broadcast, None);
+        assert_eq!(lease.server, Ipv4Addr::UNSPECIFIED);
     }
 
     #[test]
