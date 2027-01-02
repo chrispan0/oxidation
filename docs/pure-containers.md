@@ -106,6 +106,22 @@ hidden. The helpers' refusal paths are also proven in-guest:
 mapping id 0, and mapping root's id onto the caller's own
 pid, both refused before the kernel is asked.
 
+Installed-disk `compose up` is also proven (2026-12-31,
+guest proof for 1b2c9d4/c9bd68a): SELinux enforcing boot
+with no permissive fallback, uid 1000
+`unshare(CLONE_NEWUSER)` succeeding after switch_root
+moved the slot root onto `/` with `MS_MOVE` (the earlier
+plain `chroot("/sysroot")` left every guest process
+chrooted, and the kernel refuses user-namespace creation
+from a chrooted caller with EPERM), slot root mounted
+`ro,nodev,noatime` with no `nosuid` so the setuid
+`newuidmap`/`newgidmap` helpers keep mode 4755 privilege
+on exec, and `oxctl compose up`/`ps`/`down` completing
+with 0 AVCs. This supersedes the direct-kernel-only
+in-guest compose proof above for installed disks; the
+ramfs `--no-pivot` caveat still applies to
+initramfs/ephemeral-var boots only.
+
 ## Stack decision
 
 | Layer | Alpha choice | Why |
