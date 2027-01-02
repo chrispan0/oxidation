@@ -1,10 +1,12 @@
 # Oxidation Pure: signed alpha artifacts
 
-Status: **dry-run pipeline live; nothing signed or published.**
-The workflow builds rootfs + keyless qcow2/ISO (pinned kernel
-donor, [pure-kernel-donor.md](pure-kernel-donor.md)) + SBOM +
-manifest unsigned by default, and no Pure artifact has been
-signed or published through it. This page
+Status: **signing pipeline live; signed alpha artifacts exist,
+nothing published.** The workflow builds rootfs + keyless
+qcow2/ISO (pinned kernel donor,
+[pure-kernel-donor.md](pure-kernel-donor.md)) + SBOM + manifest,
+and the sign job (behind the `pure-alpha` environment's required
+reviewer) produces the cosign bundles below. Signed bundles are
+held unpublished pending a publish decision. This page
 is the design contract for alpha rootfs/qcow2/ISO artifacts and
 the verify instructions a downloader will use. Legacy container
 image signing is [supply-chain.md](supply-chain.md); Secure Boot
