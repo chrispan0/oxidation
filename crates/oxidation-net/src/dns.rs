@@ -226,14 +226,15 @@ fn decode_name(bytes: &[u8], offset: usize) -> Result<(String, usize), String> {
 
 /// Decode a name that lives inside one record's rdata. The
 /// uncompressed stream portion (labels, or the 2-byte compression
-/// pointer) must end within the rdata: a name spilling past
-/// `rdlen` into the next record is malformed even when the bytes
-/// happen to be present in the packet. The pointer *target* may
-/// of course point elsewhere in the packet.
+/// pointer) must end exactly at the end of the rdata: a name
+/// spilling past `rdlen` into the next record is malformed even
+/// when the bytes happen to be present in the packet, and so is
+/// garbage trailing the name inside `rdlen`. The pointer *target*
+/// may of course point elsewhere in the packet.
 fn decode_rdata_name(bytes: &[u8], offset: usize, rdata_end: usize) -> Result<String, String> {
     let (name, next) = decode_name(bytes, offset)?;
-    if next > rdata_end {
-        return Err("rdata name overruns rdlen".into());
+    if next != rdata_end {
+        return Err("rdata name does not consume rdlen exactly".into());
     }
     Ok(name)
 }
@@ -314,8 +315,8 @@ fn parse_records(
                 }
                 let tail = bytes
                     .get(after_rname..after_rname + 20)
-                    .filter(|_| after_rname + 20 <= rdata_end)
-                    .ok_or("SOA tail overruns rdlen")?;
+                    .filter(|_| after_rname + 20 == rdata_end)
+                    .ok_or("SOA tail does not consume rdlen exactly")?;
                 RData::Soa {
                     minimum_ttl: u32::from_be_bytes([tail[16], tail[17], tail[18], tail[19]]),
                 }
@@ -1025,5 +1026,46 @@ mod tests {
         assert!(parse_response(&build(33, &[0, 1, 0, 1, 0, 80]), 0x1234, "example.com", RecordType::Srv).is_err());
         // Honest lengths still parse.
         assert!(parse_response(&build(1, &[192, 0, 2, 1]), 0x1234, "example.com", RecordType::A).is_ok());
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_in_name_rdata() {
+        // The name in CNAME/MX/SRV rdata must consume rdlen exactly:
+        // garbage after the terminating root zero (or pointer) is a
+        // malformed record, not a valid answer to cache.
+        let build = |qtype: u16, rdata: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x1234u16.to_be_bytes());
+            out.extend_from_slice(&0x8180u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            encode_name(&mut out, "example.com").unwrap();
+            out.extend_from_slice(&qtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&[0xc0, 0x0c]);
+            out.extend_from_slice(&qtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&300u32.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(rdata);
+            out
+        };
+        let mut target = Vec::new();
+        encode_name(&mut target, "target.example.com").unwrap();
+        let mut cname = target.clone();
+        cname.push(0xee);
+        assert!(parse_response(&build(5, &cname), 0x1234, "example.com", RecordType::Cname).is_err());
+        let mut mx = vec![0, 10];
+        mx.extend_from_slice(&target);
+        mx.push(0xee);
+        assert!(parse_response(&build(15, &mx), 0x1234, "example.com", RecordType::Mx).is_err());
+        let mut srv = vec![0, 1, 0, 1, 0, 80];
+        srv.extend_from_slice(&target);
+        srv.push(0xee);
+        assert!(parse_response(&build(33, &srv), 0x1234, "example.com", RecordType::Srv).is_err());
+        // Exact-length rdata still parses.
+        assert!(parse_response(&build(5, &target), 0x1234, "example.com", RecordType::Cname).is_ok());
     }
 }
