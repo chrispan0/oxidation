@@ -605,7 +605,12 @@ pub fn apply(config: &CloudConfig, root: &Path) -> Result<ApplyReport, String> {
                 return Ok(report);
             }
         }
-        std::fs::write(&marker, format!("{instance_id}\n")).map_err(|e| e.to_string())?;
+        // The marker is written only after the hostname and keys
+        // below are on disk (see the end of this function): writing
+        // it here would make a failure mid-apply permanent, since
+        // every re-run for this instance would then no-op and the
+        // keys would never land. seed.rs writes its applied marker
+        // last for the same reason.
     }
     if let Some(hostname) = &config.hostname {
         let etc = root.join("etc");
@@ -632,6 +637,10 @@ pub fn apply(config: &CloudConfig, root: &Path) -> Result<ApplyReport, String> {
         std::fs::write(&authorized, existing).map_err(|e| e.to_string())?;
         set_mode(&authorized, 0o600)?;
         report.users.push(user.clone());
+    }
+    if let Some(instance_id) = &config.instance_id {
+        let marker = marker_dir.join("cloudinit-instance");
+        std::fs::write(&marker, format!("{instance_id}\n")).map_err(|e| e.to_string())?;
     }
     Ok(report)
 }
@@ -812,6 +821,36 @@ mod tests {
             &mut config
         )
         .is_err());
+    }
+
+    #[test]
+    fn failed_apply_does_not_mark_instance_applied() {
+        // Regression (run-0855): apply wrote the per-instance
+        // marker before the hostname/keys, so any failure after
+        // that point (here the authorized_keys symlink refusal)
+        // was permanent: re-runs for the same instance no-opped
+        // and the keys never landed.
+        let root = std::env::temp_dir().join(format!("oxpure-ci-retry-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let ssh_dir = root.join("home/admin/.ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev/null", ssh_dir.join("authorized_keys")).unwrap();
+        let mut config = CloudConfig::default();
+        config.instance_id = Some("iid-retry".to_string());
+        parse_user_data(
+            &format!("#cloud-config\nssh_authorized_keys:\n  - {KEY}\n"),
+            &mut config,
+        )
+        .unwrap();
+        assert!(apply(&config, &root).is_err());
+        // Operator fixes the cause; the retry must actually apply.
+        std::fs::remove_file(ssh_dir.join("authorized_keys")).unwrap();
+        let report = apply(&config, &root).unwrap();
+        assert_eq!(report.keys_injected, 1);
+        // And a third run for the same instance is the no-op.
+        assert_eq!(apply(&config, &root).unwrap().keys_injected, 0);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
