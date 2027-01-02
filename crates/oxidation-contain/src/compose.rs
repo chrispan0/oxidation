@@ -284,6 +284,35 @@ pub fn parse_compose(text: &str) -> Result<ComposeFile, String> {
     Ok(file)
 }
 
+/// Canonical container path for a volume target: empty and
+/// `.` segments collapse, so "/./proc", "//proc" and "/data/"
+/// mean what the kernel mount will mean ("/proc", "/proc",
+/// "/data"), not what the spelling suggests. Relative paths,
+/// `..` escapes and "/" itself have no canonical target here.
+fn canonical_volume_target(target: &str) -> Option<String> {
+    if !target.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+fn shadows_kernel_filesystem(canonical_target: &str) -> bool {
+    ["/proc", "/sys", "/dev"].iter().any(|prefix| {
+        canonical_target == *prefix || canonical_target.starts_with(&format!("{prefix}/"))
+    })
+}
+
 impl ComposeFile {
     /// Named volumes must be declared, bind targets must not
     /// collide, and no volume may shadow kernel filesystems.
@@ -296,12 +325,29 @@ impl ComposeFile {
         let declared: std::collections::BTreeSet<&str> =
             self.volumes.iter().map(String::as_str).collect();
         for service in &self.services {
-            let mut targets: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            let mut targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             for volume in &service.volumes {
-                if !targets.insert(volume.target.as_str()) {
+                // Compare and guard the canonical target, not
+                // the spelling: a programmatically built file
+                // must not smuggle "/./proc" past the kernel
+                // shadow guard or "/data/" past the duplicate
+                // check.
+                let Some(target) = canonical_volume_target(&volume.target) else {
                     return Err(format!(
-                        "compose: service {} mounts two volumes at {}",
+                        "compose: service {} volume target {:?} is not an absolute container path below / without .. escapes",
                         service.name, volume.target
+                    ));
+                };
+                if shadows_kernel_filesystem(&target) {
+                    return Err(format!(
+                        "compose: service {} volume target {:?} shadows a kernel filesystem; refusing",
+                        service.name, volume.target
+                    ));
+                }
+                if !targets.insert(target.clone()) {
+                    return Err(format!(
+                        "compose: service {} mounts two volumes at {target}",
+                        service.name
                     ));
                 }
                 if volume.kind == VolumeKind::Named && !declared.contains(volume.source.as_str()) {
@@ -759,16 +805,20 @@ fn parse_volume(text: &str) -> Result<Volume, String> {
             ))
         }
     };
-    if !target.starts_with('/') || target == "/" {
-        return Err(format!(
-            "compose: volume {text:?} target must be an absolute container path below /"
-        ));
-    }
-    if target.split('/').any(|part| part == "..")
-        || ["/proc", "/sys", "/dev"]
-            .iter()
-            .any(|prefix| target == *prefix || target.starts_with(&format!("{prefix}/")))
-    {
+    // Store the canonical spelling: "/./proc" and "//proc"
+    // are /proc to the mount, and "/data/" is /data, so the
+    // kernel-shadow and duplicate guards (and the OCI spec)
+    // must all see the one form the kernel will use.
+    let Some(target) = canonical_volume_target(target) else {
+        return Err(if target.split('/').any(|part| part == "..") {
+            format!(
+                "compose: volume {text:?} target {target:?} shadows a kernel filesystem or escapes; refusing"
+            )
+        } else {
+            format!("compose: volume {text:?} target must be an absolute container path below /")
+        });
+    };
+    if shadows_kernel_filesystem(&target) {
         return Err(format!(
             "compose: volume {text:?} target {target:?} shadows a kernel filesystem or escapes; refusing"
         ));
@@ -782,7 +832,7 @@ fn parse_volume(text: &str) -> Result<Volume, String> {
     };
     Ok(Volume {
         source: source.to_string(),
-        target: target.to_string(),
+        target,
         read_only,
         kind,
     })
@@ -1837,6 +1887,12 @@ services:
         assert_eq!(web.volumes[0].kind, VolumeKind::Named);
         assert_eq!(web.volumes[2].kind, VolumeKind::Bind);
         assert!(web.volumes[1].read_only);
+        // Non-canonical spellings are stored canonical, so the
+        // OCI destination is the path the kernel will mount.
+        let spelled =
+            parse_compose("services:\n  a:\n    image: busybox\n    volumes: [./x:/srv//app/]\n")
+                .unwrap();
+        assert_eq!(spelled.service("a").unwrap().volumes[0].target, "/srv/app");
         // Undeclared, driver options, anonymous, kernel targets,
         // duplicate targets: all refused by name.
         for (bad, needle) in [
@@ -1856,8 +1912,22 @@ services:
                 "services:\n  a:\n    image: busybox\n    volumes: [./x:/proc]\n",
                 "kernel",
             ),
+            // Alternate spellings of a kernel path are the
+            // same mount to the kernel; refuse them too.
+            (
+                "services:\n  a:\n    image: busybox\n    volumes: [./x:/./proc]\n",
+                "kernel",
+            ),
+            (
+                "services:\n  a:\n    image: busybox\n    volumes: [./x://sys]\n",
+                "kernel",
+            ),
             (
                 "services:\n  a:\n    image: busybox\n    volumes: [./x:/data, ./y:/data]\n",
+                "two volumes",
+            ),
+            (
+                "services:\n  a:\n    image: busybox\n    volumes: [./x:/data, ./y:/data/]\n",
                 "two volumes",
             ),
             (
