@@ -181,6 +181,18 @@ fn apply_lease(
 /// hardware-proof harness (scripts/intel-wifi-hardware-proof.sh)
 /// from leasing on an associated Intel card.
 fn dhcp_gate(iface: &Interface) -> Result<(), String> {
+    // Loopback, an unreadable ifindex (discovery falls back to 0),
+    // and zero/multicast MACs can never hold a lease: DHCP would
+    // go out with an unusable chaddr and --apply would encode
+    // address/default-route steps for lo or interface 0.
+    // dhcp_candidate() cannot be reused directly here because it
+    // also excludes wireless, which associated cards must pass.
+    if iface.loopback || iface.index == 0 || iface.mac == [0; 6] || iface.mac[0] & 1 == 1 {
+        return Err(format!(
+            "{} is not a DHCP-capable interface (loopback, missing ifindex, or unusable MAC)",
+            iface.name
+        ));
+    }
     if iface.wireless && !iface.carrier {
         return Err(format!(
             "{} is wireless with no carrier: not associated yet — \
@@ -425,6 +437,30 @@ mod tests {
         assert!(dhcp_gate(&iface(false, true)).is_ok());
         // Associated Intel card: carrier up, DHCP must lease.
         assert!(dhcp_gate(&iface(true, true)).is_ok());
+    }
+
+    #[test]
+    fn dhcp_gate_refuses_loopback_and_unusable_mac() {
+        // Loopback: DHCP there leases with an all-zero chaddr and
+        // --apply would put the address/default route on lo.
+        let mut lo = iface(false, true);
+        lo.name = "lo".to_string();
+        lo.mac = [0; 6];
+        lo.loopback = true;
+        assert!(dhcp_gate(&lo).is_err());
+        // Zero and multicast/broadcast MACs are not station
+        // addresses a lease can be bound to.
+        let mut zero = iface(false, true);
+        zero.mac = [0; 6];
+        assert!(dhcp_gate(&zero).is_err());
+        let mut bcast = iface(false, true);
+        bcast.mac = [0xff; 6];
+        assert!(dhcp_gate(&bcast).is_err());
+        // Index 0 means ifindex was unreadable at discovery; the
+        // link plan would encode netlink steps for interface 0.
+        let mut no_index = iface(false, true);
+        no_index.index = 0;
+        assert!(dhcp_gate(&no_index).is_err());
     }
 
     #[test]
