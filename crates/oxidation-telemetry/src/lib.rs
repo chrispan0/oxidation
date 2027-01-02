@@ -536,7 +536,11 @@ fn rotated_state(previous: State, day: u64) -> Result<State> {
         })
         .collect();
     previous_ids.push((previous.install_id, day));
-    previous_ids.truncate(16);
+    // Cap evicts the oldest entries, never the just-rotated-away id
+    // appended above: it is the one most likely to still have live
+    // server records for a later opt-out/delete to erase.
+    let excess = previous_ids.len().saturating_sub(16);
+    previous_ids.drain(..excess);
     Ok(State {
         install_id: new_install_id()?,
         created_day: day,

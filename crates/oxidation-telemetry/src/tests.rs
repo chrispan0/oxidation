@@ -873,6 +873,28 @@ fn rotation_keeps_previous_ids_for_opt_out_deletion() {
 }
 
 #[test]
+fn rotation_at_history_cap_keeps_newest_previous_id() {
+    let outgoing = format!("{:032x}", 999u32);
+    let state = State {
+        install_id: outgoing.clone(),
+        created_day: 100,
+        previous_ids: (0..16u32).map(|i| (format!("{i:032x}"), 100)).collect(),
+    };
+    let rotated = rotated_state(state, 101).unwrap();
+    assert_eq!(rotated.previous_ids.len(), 16);
+    // The just-rotated-away id is the one most likely to still have
+    // live server records; the cap must evict the oldest entry, not
+    // the newest, or opt-out deletion silently skips it.
+    assert!(rotated.all_ids(101).contains(&outgoing));
+    assert!(
+        !rotated
+            .previous_ids
+            .iter()
+            .any(|(id, _)| id == &format!("{:032x}", 0u32))
+    );
+}
+
+#[test]
 fn pending_delete_carries_multiple_ids_and_old_format_loads() {
     let state_path = temp_path("state-pending-multi");
     let _ = fs::remove_file(&state_path);
