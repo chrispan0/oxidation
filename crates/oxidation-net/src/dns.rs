@@ -210,6 +210,14 @@ fn decode_name(bytes: &[u8], offset: usize) -> Result<(String, usize), String> {
         // punycode), so rejecting non-UTF-8 labels loses nothing
         // and keeps the decoded length within the wire cap.
         let label = std::str::from_utf8(label).map_err(|_| "label is not valid UTF-8")?;
+        // A '.' inside one label is not a label separator, but
+        // joining labels with '.' would decode it as one: a single
+        // "example.com" label would pass the question-echo check
+        // for the two-label name. Reject rather than escape, as
+        // legitimate names never carry a dot inside a label.
+        if label.contains('.') {
+            return Err("dot inside label".into());
+        }
         labels.push(label.to_string());
         pos = start + len;
     }
@@ -806,6 +814,33 @@ mod tests {
         out.extend_from_slice(&1u16.to_be_bytes());
         out.extend_from_slice(&1u16.to_be_bytes());
         out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&[192, 0, 2, 1]);
+        assert!(parse_response(&out, 0x1234, "example.com", RecordType::A).is_err());
+    }
+
+#[test]
+    fn rejects_dot_inside_single_label() {
+        // One 11-byte label "example.com" is not the two-label name
+        // example.com, but joining labels with '.' decodes both to
+        // the same text, defeating the question-echo check (and
+        // owner-name matching in follow_cnames). Must reject.
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x1234u16.to_be_bytes());
+        out.extend_from_slice(&0x8180u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.push(11);
+        out.extend_from_slice(b"example.com");
+        out.push(0);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&300u32.to_be_bytes());
         out.extend_from_slice(&4u16.to_be_bytes());
         out.extend_from_slice(&[192, 0, 2, 1]);
         assert!(parse_response(&out, 0x1234, "example.com", RecordType::A).is_err());
