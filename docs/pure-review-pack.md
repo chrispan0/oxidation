@@ -59,8 +59,10 @@ In scope adversaries and the current answer:
   syscalls. Treat container isolation as alpha-grade.
 - **Tampered update or artifact.** A/B update proof rejects
   tampered payload and tampered manifest and rolls back a bad
-  slot (staged QEMU proof, [pure-boot-update.md](pure-boot-update.md)),
-  but A/B update is **not yet wired into the shipped image**.
+  slot (QEMU proof, [pure-boot-update.md](pure-boot-update.md)),
+  and `oxidation-abupdate` ships in the image, but in-guest
+  apply/mark-good/rollback are **not yet available to the
+  admin account** (host-side or installer/rescue media today).
   Artifact signing is cosign keyless from CI; no signed Pure
   artifact exists yet, so download integrity today rests on
   hashes you obtain out of band.

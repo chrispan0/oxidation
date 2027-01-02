@@ -227,10 +227,15 @@ live-AP proof owed; wired-only claim), containers ship in the
 rootfs (pull + youki + compose; in-guest pull and two-service
 compose up proven 2026-12-25 with PID 1 cgroup delegation and
 setuid newuidmap/newgidmap helpers; sigstore verifier and LSM
-profile are gaps), A/B update + rollback proven end to end in the staged
-QEMU proof (stage, reboot, mark-good, tampered payload/manifest
-rejected, bad-slot rollback; docs/pure-boot-update.md) but not
-yet wired into the shipped image,
+profile are gaps), A/B update + rollback proven end to end
+in QEMU (stage, reboot, mark-good, tampered payload/manifest rejected,
+bad-slot rollback; docs/pure-boot-update.md) and
+`oxidation-abupdate` ships in the image, but in-guest
+apply/mark-good/rollback are not yet available to the admin
+account (no disk write, no sudo/root shell): today those
+verbs run host-side against the disk image or from
+installer/rescue media, with an init-owned staging path
+planned,
 the SELinux zero-AVC enforcing soak is a beta gate, real-disk
 install from the live ISO ships in alpha (hub-and-spoke TUI,
 QEMU/OVMF-proven; docs/pure-installer.md), and bare-metal and
@@ -371,7 +376,7 @@ inventoried per pin in [pure-unsafe-ledger.md](pure-unsafe-ledger.md)
 | Firewall | oxidation-guard default-deny, direct nfnetlink apply (no `nft` binary), applied by PID 1 before networking | Rust | 0 | done (alpha): netns proof vs rendered ruleset + packet tests | track B |
 | Containers | youki 0.9.0 static-musl + oxidation-contain, alpha scope (Chris, 2026-12-24); OCI pull + cosign verify-before-unpack policy + rustls HTTPS, compose subset, all shipped in rootfs with size budgets | Rust | 0 | in-progress: seccomp enforced in QEMU proof; in-guest pull proven 2026-12-24, in-guest two-service compose up proven 2026-12-25 (PID 1 cgroup delegation + setuid newuidmap/newgidmap, range uid/gid map); sigstore verifier, LSM profile gaps | containers track |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
-| OS update / rollback | A/B slots in installed layout; oxidation-update policy + oxpkg staging (donor); staged boot/update proof | Rust | 0 | in-progress: signed stage/reboot/mark-good, tampered payload and tampered manifest rejected, bad-slot rollback proven end to end in the staged QEMU proof 2026-12-24; not yet wired into the shipped image | unassigned |
+| OS update / rollback | A/B slots in installed layout; `oxidation-abupdate` in image; boot/update proof | Rust | 0 | in-progress: `oxidation-abupdate` ships in the image; signed stage/reboot/mark-good, tampered payload and tampered manifest rejected, bad-slot rollback proven end to end in QEMU; in-guest apply/mark-good/rollback not yet available to the admin account (host-side or installer/rescue media today, init-owned staging path planned) | unassigned |
 | Installer | oxidation-pure-install (hub TUI + scriptable) | Rust | 0 | done (alpha, QEMU-proven): live ISO hub (destination/network/admin spokes, typed disk-name erase confirmation, boot/mounted/seed disks excluded) installs ESP+root-a+root-b+var to a real block device or image file, staged from the live root, admin key/password into var, no baked host key; static mke2fs C exception in live media only, stripped from the installed root; bare-metal install mileage owed | installer track |
 | Bootloader | Rust UEFI loader + UKI; decision (Chris, 2026-12-24): upstream Microsoft-signed shim is an accepted C exception | Rust + shim (C exception) | 0 | in-progress: shim/MOK hardware proof; serial-absent panic fixed 2026-12-24 (console logging best-effort, UEFI build verified), absent-serial headless QEMU proof 3/3 2026-12-25 | unassigned |
 | Web UI | oxidation-web, loopback + first-boot token + HMAC session cookie + uid drop after bind (`nobody` in Pure) | Rust | 0 | done (alpha); TLS via proxy/SSH tunnel, no native TLS claim | web track |
@@ -386,7 +391,7 @@ inventoried per pin in [pure-unsafe-ledger.md](pure-unsafe-ledger.md)
 | Device manager | devtmpfs + static list + devmgr coldplug/hotplug/by-label | Rust | 0 | done (alpha); no udev rules, no firmware user-helper | track A |
 | SELinux | own monolithic policy (selinux/pure), PID 1 load + service domains + known-path relabel; alpha tries enforcing, permissive fallback documented | policy + Rust | 0 | gap: enforcing soak/AVC-clean beta gate, contain/netd/wpa/installer transition wiring | selinux track |
 | Firmware | optional Intel bundle at `/lib/firmware`, absent by default (decided 2026-12-24) | binary | n/a | gap: optional package + licensing inventory | kernel track |
-| Persistent rootfs | A/B ext4 slot root ro + ext4 var rw, switch_root stage 2 (install-proof proven) | Rust | 0 | done (alpha); encryption gap, A/B update wiring into shipped image gap (staged proof passes) | track A |
+| Persistent rootfs | A/B ext4 slot root ro + ext4 var rw, switch_root stage 2 (install-proof proven) | Rust | 0 | done (alpha); encryption gap, in-guest A/B apply/mark-good/rollback gap (tool ships; host-side/rescue proof passes) | track A |
 | Backup / restore | oxidation-backup (ships in Pure rootfs as `/bin/oxidation-backup`) | Rust | 0 | in-progress: user-files-only snapshot/wipe/restore drill proven 2026-12-25 as uid 1000, defaults aligned to user files (home directory into `$HOME/backups`) and whole-`/var` refused for non-root with a root-only message; identity-file (host key/web token) restore still owed and unproven, whole-`/var` is root-shell only by decision, no sudo/doas | unassigned |
 | Crash handling | kernel panic reboot only | n/a | n/a | gap: kdump equivalent, watchdog | unassigned |
 | Entropy / RNG | kernel CRNG | C | n/a | done via kernel; seed persistence gap | track A |
@@ -519,9 +524,10 @@ inventoried per pin in [pure-unsafe-ledger.md](pure-unsafe-ledger.md)
 - **Data loss:** the persistent A/B + var layout is proven in
   the install proof, and signed A/B stage/reboot/mark-good,
   tampered payload/manifest rejection, and bad-slot rollback
-  are proven end to end in the staged QEMU proof, but that
-  update path is not yet wired into the shipped image and
-  there is no encryption; alpha disk layout decisions are
+  are proven end to end in QEMU and `oxidation-abupdate`
+  ships in the image, but in-guest apply/mark-good/rollback
+  are not yet available to the admin account and there is
+  no encryption; alpha disk layout decisions are
   hard to reverse and need care before anyone installs. The
   benchmark findings (SFTP large-put truncation, shell/exec
   stdin slow-consumer disconnect, bootloader serial-absent
@@ -538,7 +544,7 @@ first, x86_64 UEFI first, no WiFi in alpha.
 | Milestone | Target | What moves it |
 | --- | --- | --- |
 | M1 VM boot proof, 2.0.0-beta tag | done 2026-12-24 | - |
-| Alpha ISO/qcow2: persistent var + installer + seed first-boot + firewall default-deny + console password + switch_root + device manager + privsep SSH/web + brush/coreutils + containers in rootfs (in-guest pull and two-service compose up proven 2026-12-25) done (alpha proof); remaining signed/published artifacts, A/B update wiring into shipped image, bare-metal/Ventoy retest (real-disk install from the live ISO shipped in alpha, QEMU-proven) | 2-4 weeks: mid to late Jan 2027 | Secure Boot signing, user/auth model |
+| Alpha ISO/qcow2: persistent var + installer + seed first-boot + firewall default-deny + console password + switch_root + device manager + privsep SSH/web + brush/coreutils + containers in rootfs (in-guest pull and two-service compose up proven 2026-12-25) done (alpha proof); remaining signed/published artifacts, in-guest A/B apply/mark-good/rollback for the admin account, bare-metal/Ventoy retest (real-disk install from the live ISO shipped in alpha, QEMU-proven) | 2-4 weeks: mid to late Jan 2027 | Secure Boot signing, user/auth model |
 | Beta for ~10 diverse users: bare-metal + cloud boots, WiFi or documented wired-only, containers or documented none, SELinux enforcing, backup/restore, update + rollback proof, docs | 6-10 weeks after alpha: Mar-Apr 2027 | hardware diversity, WiFi, container runtime choice, support load from first users |
 | Pure fully replaces appliance (archive complete, README/site Pure-only, 1.1 EOL notice) | at beta, Apr 2027 | alpha evidence quality |
 | Stable 2.0 (not beta) | 4-7 months from now: Apr-Jul 2027 | beta bug rate, kernel supply chain, Chris's May/Jun 2027 capacity |

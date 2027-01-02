@@ -71,8 +71,11 @@ version, not a replacement:
 
 - No signed/published artifact yet; download integrity rests on
   hashes obtained out of band until the first signed alpha.
-- A/B update and rollback are proven in a staged QEMU proof but
-  not wired into the shipped image. Do not expect updates.
+- A/B update and rollback are proven in QEMU and
+  `oxidation-abupdate` ships in the image, but in-guest
+  apply/mark-good/rollback are not yet available to the admin
+  account. Do not expect in-guest updates; today those verbs
+  run host-side or from installer/rescue media.
 - SELinux tries enforcing with a permissive fallback; the
   zero-AVC enforcing soak is a beta gate. AVC denials in your
   logs are useful reports, not surprises.
