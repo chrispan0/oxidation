@@ -645,8 +645,12 @@ impl Resolver {
 
 fn follow_cnames(answers: &[Record], name: &str, record_type: RecordType) -> Vec<Record> {
     let mut current = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    // Effective TTL of the chain: a short-lived CNAME must cap how
+    // long the final records are cached, or the answer outlives
+    // the alias that led to it.
+    let mut chain_ttl = u32::MAX;
     for _ in 0..8 {
-        let direct: Vec<Record> = answers
+        let mut direct: Vec<Record> = answers
             .iter()
             .filter(|record| {
                 record.record_type == record_type && record.name.eq_ignore_ascii_case(&current)
@@ -654,19 +658,23 @@ fn follow_cnames(answers: &[Record], name: &str, record_type: RecordType) -> Vec
             .cloned()
             .collect();
         if !direct.is_empty() {
+            for record in &mut direct {
+                record.ttl = record.ttl.min(chain_ttl);
+            }
             return direct;
         }
-        let Some(target) = answers.iter().find_map(|record| match &record.data {
+        let Some((target, ttl)) = answers.iter().find_map(|record| match &record.data {
             RData::Name(target)
                 if record.record_type == RecordType::Cname
                     && record.name.eq_ignore_ascii_case(&current) =>
             {
-                Some(target.clone())
+                Some((target.clone(), record.ttl))
             }
             _ => None,
         }) else {
             return Vec::new();
         };
+        chain_ttl = chain_ttl.min(ttl);
         current = target.to_ascii_lowercase();
     }
     Vec::new()
@@ -947,5 +955,30 @@ mod tests {
         let resolved = follow_cnames(&answers, "www.example.com", RecordType::A);
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].data, RData::A(Ipv4Addr::new(192, 0, 2, 9)));
+    }
+
+    #[test]
+    fn cname_chain_ttl_caps_cached_answer() {
+        // The A record may live an hour, but the CNAME pointing at
+        // it expires in 5s: caching the answer for the A TTL would
+        // keep resolving through a target the zone has withdrawn.
+        // Effective TTL of a chain is the minimum along it.
+        let answers = vec![
+            Record {
+                name: "www.example.com".into(),
+                record_type: RecordType::Cname,
+                ttl: 5,
+                data: RData::Name("example.com".into()),
+            },
+            Record {
+                name: "example.com".into(),
+                record_type: RecordType::A,
+                ttl: 3600,
+                data: RData::A(Ipv4Addr::new(192, 0, 2, 9)),
+            },
+        ];
+        let resolved = follow_cnames(&answers, "www.example.com", RecordType::A);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].ttl, 5);
     }
 }
