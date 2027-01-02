@@ -427,6 +427,10 @@ fn validate_service_dns_names(services: &[Service]) -> Result<(), String> {
     ];
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for service in services {
+        // The plan builds the DNS zone, so a programmatically
+        // built file gets the label-shape guard too, not just
+        // a parsed one.
+        validate_service_name(&service.name)?;
         let lower = service.name.to_ascii_lowercase();
         if RESERVED.contains(&lower.as_str()) {
             return Err(format!(
@@ -445,13 +449,21 @@ fn validate_service_dns_names(services: &[Service]) -> Result<(), String> {
 }
 
 fn validate_service_name(name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || name.len() > 63
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        || name.starts_with(['-', '.'])
-    {
+    // A service name is a DNS name: a query's labels join
+    // with single dots (dns.rs), so an empty label ("web.",
+    // "a..b") can never match a lookup and renders a broken
+    // /etc/hosts line, leaving the service unreachable by
+    // name while it looks declared. Labels may not start or
+    // end with a hyphen either.
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    if name.is_empty() || name.len() > 63 || !name.split('.').all(label_ok) {
         return Err(format!("compose: invalid service name {name:?}"));
     }
     Ok(())
@@ -2035,6 +2047,34 @@ services:
         assert!(network_plan("demo", &built)
             .unwrap_err()
             .contains("differ only by case"));
+    }
+
+    #[test]
+    fn service_names_with_empty_or_hyphen_edge_labels_rejected() {
+        // Service names are DNS names: a query's labels join
+        // with single dots, so "web." and "a..b" can never
+        // match a lookup (and render a broken /etc/hosts line),
+        // yet they used to parse clean and leave the service
+        // unreachable by name. A label may not start or end
+        // with a hyphen either.
+        for name in ["web.", "a..b", "a.-b", "a-.b", "web-", "-web"] {
+            let text = format!("services:\n  {name}:\n    image: busybox\n");
+            assert!(
+                parse_compose(&text)
+                    .unwrap_err()
+                    .contains("invalid service name"),
+                "{name}"
+            );
+        }
+        // Ordinary dotted and underscored names still parse,
+        // and the plan refuses a programmatically built
+        // unreachable name too.
+        let ok = "services:\n  web-cache_1:\n    image: busybox\n  api.v2:\n    image: busybox\n";
+        assert!(parse_compose(ok).is_ok());
+        let built = bare_file(vec![bare_service("web.", &[])]);
+        assert!(network_plan("demo", &built)
+            .unwrap_err()
+            .contains("invalid service name"));
     }
 
     #[test]
