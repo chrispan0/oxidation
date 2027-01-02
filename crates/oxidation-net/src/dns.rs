@@ -320,7 +320,17 @@ fn parse_records(
                     minimum_ttl: u32::from_be_bytes([tail[16], tail[17], tail[18], tail[19]]),
                 }
             }
-            _ => RData::Unknown(rdata.to_vec()),
+            // Every known type is handled above, so reaching here
+            // means a malformed rdlen for a typed record (A != 4,
+            // AAAA != 16, MX < 3, SRV < 7). Reject the response
+            // rather than surface an Unknown payload under a typed
+            // record_type, which follow_cnames would return as a
+            // valid answer and cache_positive would cache.
+            _ => {
+                return Err(format!(
+                    "malformed {record_type:?} rdata length {rdlen}"
+                ));
+            }
         };
         records.push(Record {
             name,
@@ -980,5 +990,40 @@ mod tests {
         let resolved = follow_cnames(&answers, "www.example.com", RecordType::A);
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].ttl, 5);
+    }
+
+    #[test]
+    fn rejects_malformed_typed_rdata_lengths() {
+        // A known type with the wrong rdlen (A != 4, AAAA != 16,
+        // MX < 3, SRV < 7) is malformed, not an Unknown record:
+        // keeping the typed record_type would let follow_cnames
+        // return it as a valid answer and cache_positive cache it,
+        // so resolve() reports success with no usable address.
+        let build = |qtype: u16, rdata: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x1234u16.to_be_bytes());
+            out.extend_from_slice(&0x8180u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            encode_name(&mut out, "example.com").unwrap();
+            out.extend_from_slice(&qtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&[0xc0, 0x0c]);
+            out.extend_from_slice(&qtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&300u32.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(rdata);
+            out
+        };
+        // A with 5 rdata bytes, AAAA with 4, MX with 2, SRV with 6.
+        assert!(parse_response(&build(1, &[192, 0, 2, 1, 99]), 0x1234, "example.com", RecordType::A).is_err());
+        assert!(parse_response(&build(28, &[192, 0, 2, 1]), 0x1234, "example.com", RecordType::Aaaa).is_err());
+        assert!(parse_response(&build(15, &[0, 10]), 0x1234, "example.com", RecordType::Mx).is_err());
+        assert!(parse_response(&build(33, &[0, 1, 0, 1, 0, 80]), 0x1234, "example.com", RecordType::Srv).is_err());
+        // Honest lengths still parse.
+        assert!(parse_response(&build(1, &[192, 0, 2, 1]), 0x1234, "example.com", RecordType::A).is_ok());
     }
 }
