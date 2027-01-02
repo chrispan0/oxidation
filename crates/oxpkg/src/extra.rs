@@ -174,9 +174,20 @@ fn valid_arch(arch: &str) -> bool {
 }
 
 /// Payload path rules: relative, normal components only, under an
-/// allowed top-level directory, never the manifest itself.
+/// allowed top-level directory, never the manifest itself. The
+/// spelling must be canonical (no empty, "." or ".." segments):
+/// activation counts raw '/' for the relative store symlink depth
+/// and keys duplicate/conflict checks on the raw string, so a
+/// "bin//x" or "bin/./x" spelling would link one level too high
+/// and bypass a "bin/x" conflict.
 fn valid_payload_path(path: &str) -> bool {
-    if path.is_empty() || path.contains('\\') || path == "manifest.txt" {
+    if path.is_empty()
+        || path.contains('\\')
+        || path == "manifest.txt"
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
         return false;
     }
     let p = Path::new(path);
@@ -2018,6 +2029,15 @@ mod tests {
         assert!(!valid_payload_path("etc/cron.d/x"));
         assert!(!valid_payload_path("lib/libc.so"));
         assert!(!valid_payload_path("manifest.txt"));
+        // Non-canonical spellings of an allowed path must not pass:
+        // activation counts raw '/' for the relative store symlink
+        // depth and keys file-conflict checks on the raw string, so
+        // "bin//x" / "bin/./x" would link one level too high and
+        // bypass a "bin/x" conflict.
+        assert!(!valid_payload_path("bin//hello-ox"));
+        assert!(!valid_payload_path("bin/./hello-ox"));
+        assert!(!valid_payload_path("bin/hello-ox/"));
+        assert!(valid_payload_path("bin/.hello-ox"));
         assert!(valid_extra_name("hello-ox"));
         assert!(!valid_extra_name("../hello"));
         assert!(!valid_extra_name("-hello"));
