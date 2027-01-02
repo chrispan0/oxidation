@@ -107,8 +107,10 @@ pub struct Response {
 
 pub fn valid_name(name: &str) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
+    // Text form caps at 253: wire form adds one length byte per
+    // label plus the root zero, and must stay within 255 bytes.
     !name.is_empty()
-        && name.len() < MAX_NAME_BYTES
+        && name.len() <= MAX_NAME_BYTES - 2
         && name.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= MAX_LABEL_BYTES
@@ -195,7 +197,9 @@ fn decode_name(bytes: &[u8], offset: usize) -> Result<(String, usize), String> {
             return Err("label overruns packet".into());
         };
         total += len + 1;
-        if total > MAX_NAME_BYTES {
+        // total excludes the root zero, so it must stay under the
+        // 255-byte wire cap, not merely at it.
+        if total >= MAX_NAME_BYTES {
             return Err("name too long".into());
         }
         // Strict UTF-8, not lossy: from_utf8_lossy expands each
@@ -752,6 +756,23 @@ mod tests {
         assert!(!valid_name("-bad.example"));
         assert!(!valid_name("bad..example"));
         assert!(!valid_name("evil.example\nnameserver 6.6.6.6"));
+        // Wire form is label lengths + labels + root zero, capped at
+        // 255 bytes: 63+63+63+61 text (253 chars) fits exactly,
+        // one more char (254) encodes to 256 wire bytes.
+        let max_name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(max_name.len(), 253);
+        assert!(valid_name(&max_name));
+        assert!(valid_name(&format!("{max_name}.")));
+        let over_name = format!("{max_name}e");
+        assert_eq!(over_name.len(), 254);
+        assert!(!valid_name(&over_name));
+        assert!(build_query(1, &over_name, RecordType::A).is_err());
         let rendered = render_resolv_conf(
             &[IpAddr::from([1, 1, 1, 1])],
             &["lan.example".into(), "bad domain".into()],
@@ -759,6 +780,35 @@ mod tests {
         assert!(rendered.contains("search lan.example\n"));
         assert!(rendered.contains("nameserver 1.1.1.1\n"));
         assert!(!rendered.contains("bad domain"));
+    }
+
+    #[test]
+    fn rejects_decoded_name_over_wire_cap() {
+        // Answer owner labels 63+63+63+62: label lengths + labels
+        // total 255, plus the root zero the wire name is 256 bytes,
+        // one over the 255-byte cap. Must reject, not decode a
+        // 254-char name valid_name would refuse to encode.
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x1234u16.to_be_bytes());
+        out.extend_from_slice(&0x8180u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        encode_name(&mut out, "example.com").unwrap();
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        for (label, len) in [(b'a', 63usize), (b'b', 63), (b'c', 63), (b'd', 62)] {
+            out.push(len as u8);
+            out.extend(std::iter::repeat_n(label, len));
+        }
+        out.push(0);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&[192, 0, 2, 1]);
+        assert!(parse_response(&out, 0x1234, "example.com", RecordType::A).is_err());
     }
 
     #[test]
