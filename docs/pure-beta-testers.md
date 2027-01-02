@@ -1,9 +1,10 @@
 # Oxidation Pure: beta tester pack
 
-Status: **2.4.0-alpha Bronze. No signed Pure artifact has been published yet.**
-This pack is ready for the first signed alpha; until that exists,
-the only honest way to test is building from source, and the
-install steps below describe the artifact flow that will apply.
+Status: **2.4.0-alpha Bronze. Signed alpha bundles exist; none
+is published yet.** Signed bundles are held unpublished
+pending a publish decision; until one is published, the only
+honest way to test is building from source, and the install
+steps below describe the artifact flow that will apply.
 Pure is not yet proven on a machine you care about: the
 alpha live ISO installs to a real disk through the hub TUI
 (destination/network/admin, typed disk-name erase
@@ -69,8 +70,8 @@ than shipping a partial image.
 From [pure.md](pure.md) honest limits; this list is the tester
 version, not a replacement:
 
-- No signed/published artifact yet; download integrity rests on
-  hashes obtained out of band until the first signed alpha.
+- Signed alpha bundles exist but none is published yet; there
+  is no public download to verify until a publish decision.
 - A/B update and rollback are proven in QEMU and
   `oxidation-abupdate` ships in the image, but in-guest
   apply/mark-good/rollback are not yet available to the admin

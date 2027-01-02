@@ -1,7 +1,8 @@
 # Oxidation Pure: independent review pack
 
-Status: **alpha, unsigned, not for production.** Nothing in this
-pack is an audit result. It is the map a reviewer needs to check
+Status: **alpha, not for production; signed bundles exist but
+are held unpublished.** Nothing in this pack is an audit
+result. It is the map a reviewer needs to check
 the claims Pure actually makes, in one place, with the losses and
 gaps stated next to the claims. Prepared 2026-12-25 against main
 `3b2d7fe`. Where this page and a topic page disagree, the topic
@@ -20,7 +21,7 @@ listed, sized, and gated rather than omitted from the claim.
 | Zero `unsafe` in Oxidation's own Rust (`crates/`, 18 crates) | Workspace lint `unsafe_code = "deny"` in `Cargo.toml`; [pure-unsafe-ledger.md](pure-unsafe-ledger.md) | `python3 scripts/pure-unsafe-ledger.py --check` (CI growth gate); grep for `allow(unsafe_code)` |
 | One documented `unsafe` exception in `boot/oxidation-boot` | Ledger; [pure-boot-update.md](pure-boot-update.md) | Same gate: hard cap fails on a second block |
 | Public artifacts are keyless (no baked SSH/host keys) | [pure-signed-artifacts.md](pure-signed-artifacts.md) | `python3 scripts/pure-artifacts.py verify --dir .` on a downloaded set; keyless gate fails closed on key material |
-| Signed artifacts verify to this repo's workflow identity | [pure-signed-artifacts.md](pure-signed-artifacts.md) (cosign keyless, Rekor) | `cosign verify-blob` with the documented identity regexp; note: no signed Pure artifact has been published yet, so today this claim is pipeline-only |
+| Signed artifacts verify to this repo's workflow identity | [pure-signed-artifacts.md](pure-signed-artifacts.md) (cosign keyless, Rekor) | `cosign verify-blob` with the documented identity regexp; note: signed bundles exist but none is published yet, so this is verifiable on a held bundle, with no public download yet |
 | Kernel is a pinned, hash- and GPG-verified donor | `kernel/pure-donor.env`; [pure-kernel-donor.md](pure-kernel-donor.md) | Re-run `scripts/pure-fetch-kernel-donor.sh`; a hash mismatch must fail closed |
 | Guard is default-deny before networking | [pure-guard.md](pure-guard.md) | `scripts/pure-guard-netns-proof.sh`; packet tests in the proof |
 | SSH is key-only, non-root, privilege-separated | [pure-network-ssh.md](pure-network-ssh.md) | `scripts/ssh-privsep-itest.sh`; known limit below |
@@ -63,9 +64,9 @@ In scope adversaries and the current answer:
   and `oxidation-abupdate` ships in the image, but in-guest
   apply/mark-good/rollback are **not yet available to the
   admin account** (host-side or installer/rescue media today).
-  Artifact signing is cosign keyless from CI; no signed Pure
-  artifact exists yet, so download integrity today rests on
-  hashes you obtain out of band.
+  Artifact signing is cosign keyless from CI and signed
+  bundles exist, but they are held unpublished, so there is
+  no public download to verify yet.
 - **Local unprivileged user.** Admin is uid 1000, root is locked,
   console login is Argon2id with lockout and audit. There is no
   sudo in the image and no user management yet (static
