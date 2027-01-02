@@ -328,6 +328,9 @@ fn parse_options(field: &str) -> Result<Restrictions, String> {
             }
             "expiry-time" => {
                 let expiry = value.ok_or("expiry-time option needs a value")?;
+                if restrictions.expiry_unix.is_some() {
+                    return Err("duplicate expiry-time option in authorized_keys".into());
+                }
                 restrictions.expiry_unix = Some(parse_expiry(&expiry)?);
             }
             "from" => {
@@ -544,6 +547,17 @@ mod tests {
                 .unwrap();
         assert!(parsed.keys[0].restrictions.permits(None, 1_798_761_599));
         assert!(!parsed.keys[0].restrictions.permits(None, 1_798_761_600));
+        // A second expiry-time must not silently overwrite the first:
+        // last-wins would let a later option extend the key past the
+        // expiry an earlier option (or tooling appending one) set.
+        // Duplicate command=/from= are refused the same way.
+        for line in [
+            format!("expiry-time=\"20270101\",expiry-time=\"20990101\" ssh-ed25519 {BLOB}\n"),
+            format!("expiry-time=\"20990101\",expiry-time=\"20270101\" ssh-ed25519 {BLOB}\n"),
+            format!("expiry-time=\"20270101\",expiry-time=\"20270101\" ssh-ed25519 {BLOB}\n"),
+        ] {
+            assert!(parse_authorized_keys(&line).is_err(), "{line}");
+        }
     }
 
     #[test]
