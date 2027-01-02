@@ -77,9 +77,12 @@ brush/coreutils/youki in the proof rootfs), gate script
   permissive domains, zero dontaudit, zero booleans,
   neverallow assertions over the crown jewels.
 
-This is alpha evidence, not the beta gate: no installer or
-installed-disk enforcing boot yet, no soak, no
-update/rollback or Wi-Fi surface, contain/netd/wpa/installer
+This is alpha evidence, not the beta gate. An installed-disk
+enforcing boot is now proven (2026-12-31 compose guest proof:
+enforcing with no permissive fallback, `compose up`/`ps`/`down`
+OK, 0 AVCs in that proof; [pure-containers.md](pure-containers.md)),
+but there is still no soak and no update/rollback or Wi-Fi
+surface in that evidence, and contain/netd/wpa/installer
 domains exist in policy but their transition wiring is not
 landed (oxctl compose/contain-pull still runs in `admin_t`),
 and policy-load failure still falls back to permissive
