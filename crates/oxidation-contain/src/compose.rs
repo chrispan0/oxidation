@@ -273,6 +273,7 @@ pub fn parse_compose(text: &str) -> Result<ComposeFile, String> {
         validate_service_name(service_name)?;
         parsed.push(parse_service(service_name, body)?);
     }
+    validate_service_dns_names(&parsed)?;
     let file = ComposeFile {
         name,
         services: parsed,
@@ -406,6 +407,41 @@ fn parse_volume_declarations(value: &Node) -> Result<Vec<String>, String> {
         names.push(name.clone());
     }
     Ok(names)
+}
+
+/// Service names are DNS names: the project resolver and
+/// `/etc/hosts` match them case-insensitively and the first
+/// match wins (dns.rs), so `Web` beside `web` would leave one
+/// service unreachable by name while both look declared. The
+/// resolver/hosts names for the gateway and loopback are
+/// likewise already taken: a service called `gateway` would
+/// answer in DNS but lose to the gateway line in `/etc/hosts`,
+/// so the same name would resolve two ways in one container.
+/// Refuse both by name instead of shadowing silently.
+fn validate_service_dns_names(services: &[Service]) -> Result<(), String> {
+    const RESERVED: &[&str] = &[
+        "gateway",
+        "localhost",
+        "ip6-localhost",
+        "host.containers.internal",
+    ];
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for service in services {
+        let lower = service.name.to_ascii_lowercase();
+        if RESERVED.contains(&lower.as_str()) {
+            return Err(format!(
+                "compose: service name {:?} is reserved for the project gateway/loopback resolver names; rename the service",
+                service.name
+            ));
+        }
+        if let Some(first) = seen.insert(lower, service.name.as_str()) {
+            return Err(format!(
+                "compose: services {first:?} and {:?} differ only by case; service names resolve case-insensitively, so one would shadow the other; rename one",
+                service.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_service_name(name: &str) -> Result<(), String> {
@@ -913,6 +949,10 @@ impl NetworkPlan {
 
 /// Assign gateway + one address per service in declaration order.
 pub fn network_plan(project: &str, file: &ComposeFile) -> Result<NetworkPlan, String> {
+    // The plan is what builds the DNS zone, so a
+    // programmatically built file gets the same name guards
+    // parse_compose applies, not just a parsed one.
+    validate_service_dns_names(&file.services)?;
     if file.services.len() > MAX_SERVICES {
         return Err(format!(
             "compose: {} services exceed the project subnet capacity ({MAX_SERVICES})",
@@ -1961,6 +2001,40 @@ services:
             Some("fd10:9977::3".parse().unwrap())
         );
         assert_eq!(plan.dns_zone().services.len(), 2);
+    }
+
+    #[test]
+    fn case_variant_and_reserved_service_names_rejected() {
+        // DNS/hosts matching is case-insensitive and first
+        // match wins, so Web beside web shadows one service.
+        let both = "services:\n  Web:\n    image: busybox\n  web:\n    image: busybox\n";
+        assert!(parse_compose(both)
+            .unwrap_err()
+            .contains("differ only by case"));
+        // Gateway/loopback resolver names are already taken,
+        // in any case.
+        for name in [
+            "gateway",
+            "Gateway",
+            "localhost",
+            "ip6-localhost",
+            "host.containers.internal",
+        ] {
+            let text = format!("services:\n  {name}:\n    image: busybox\n");
+            assert!(
+                parse_compose(&text).unwrap_err().contains("reserved"),
+                "{name}"
+            );
+        }
+        // An uppercase name on its own is fine, and the plan
+        // (which builds the DNS zone) refuses a programmatically
+        // built case-variant pair too.
+        let one = "services:\n  Web:\n    image: busybox\n  cache:\n    image: busybox\n";
+        assert!(parse_compose(one).is_ok());
+        let built = bare_file(vec![bare_service("Web", &[]), bare_service("web", &[])]);
+        assert!(network_plan("demo", &built)
+            .unwrap_err()
+            .contains("differ only by case"));
     }
 
     #[test]
