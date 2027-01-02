@@ -1,15 +1,27 @@
 # FAQ
 
-Short, honest answers. If an answer here disagrees with marketing copy
-anywhere else, this file wins and the other copy should be fixed.
+> **Scope: legacy 1.1 Azure appliance, unless Pure is named.**
+> Oxidation is now Pure 2.4.0-alpha Bronze: fully Rust userspace
+> on a well-kept Linux kernel, Rust PID 1, no public Pure
+> download yet (see [pure.md](pure.md) and the
+> [README](../README.md)). The answers below mostly describe the
+> frozen legacy 1.1 Azure appliance (AlmaLinux/bootc, systemd
+> PID 1), kept for that downloadable beta.
+
+Short, honest answers. If a legacy answer here disagrees with
+marketing copy anywhere else, this file wins and the other copy
+should be fixed. For Pure direction and status, the README and
+[pure.md](pure.md) win over this page.
 
 ## Is Oxidation a new operating system kernel written in Rust?
 
-No. Oxidation runs the upstream Linux kernel from its AlmaLinux 10 bootc
-base. The kernel is not rewritten, in Rust or anything else. "Rust-first"
-means the Oxidation layer on top of that base (`oxctl`, `oxpkg`, the
-agent, the installer) is written in Rust. systemd is PID 1; the
-`oxidation-init` crate is a research stub and says so when run.
+No, for either line. Pure runs an upstream Linux kernel under a
+Rust userspace, with `oxidation-init` as PID 1. The legacy 1.1
+appliance runs the upstream Linux kernel from its AlmaLinux 10
+bootc base, with systemd as PID 1; there, "Rust-first" means the
+Oxidation layer on top of that base (`oxctl`, `oxpkg`, the agent,
+the installer) is written in Rust. The kernel is not rewritten,
+in Rust or anything else.
 
 ## Is it a RHEL rebuild?
 
